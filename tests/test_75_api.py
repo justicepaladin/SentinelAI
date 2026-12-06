@@ -781,6 +781,37 @@ class Api75Tests(unittest.TestCase):
         self.assertEqual(request_json("GET", path, token=self.admin_token,
                                       query={"limit": 0})[0], 422)
 
+    def test_recent_flows_derives_severity_from_log_flags(self) -> None:
+        writer = self._use_file_audit_log()
+        cases = [
+            ("normal", {"anomaly": False, "critical": False}),
+            ("normal", {"anomaly": False, "severity": "warning"}),
+            ("warning", {"anomaly": False, "unrecognized_device": True}),
+            ("warning", {"anomaly": False, "link_degraded": True}),
+            ("high", {"anomaly": True, "severity": "warning"}),
+            ("high", {"anomaly": True, "unrecognized_device": True, "link_degraded": True}),
+            ("critical", {"critical": True, "anomaly": True,
+                          "unrecognized_device": True, "link_degraded": True}),
+            ("critical", {"critical": True, "anomaly": False}),
+            ("critical", {"critical": True}),
+            ("warning", {"unrecognized_device": True}),
+            ("warning", {"link_degraded": True}),
+        ]
+        for index, (_, flags) in enumerate(cases, start=1):
+            writer.log_traffic(
+                site_id=self.site_a_id, sensor_id=self.sensor_a_id,
+                source_ip=f"8.8.8.{index}", **flags,
+            )
+
+        path = f"/sensors/{self.sensor_a_id}/recent-flows"
+        for token in (self.sensor_token_a, self.admin_token):
+            with self.subTest(token=token):
+                status, body = request_json("GET", path, token=token)
+                self.assertEqual(status, 200)
+                self.assertEqual(body["count"], len(cases))
+                self.assertEqual([flow["severity"] for flow in body["flows"]],
+                                 [severity for severity, _ in reversed(cases)])
+
     def test_recent_flows_rejects_other_sensors_of_same_or_other_site(self) -> None:
         self._use_file_audit_log()
         with patch.object(main, "_predict_mse", return_value=P90):
@@ -794,9 +825,13 @@ class Api75Tests(unittest.TestCase):
                 token_hash=hashlib.sha256(sibling_token.encode()).hexdigest(),
             ))
         path = f"/sensors/{self.sensor_a_id}/recent-flows"
-        self.assertEqual(request_json("GET", path, token=self.sensor_token_a)[0], 200)
-        self.assertEqual(request_json("GET", path, token=self.sensor_token_b)[0], 403)
-        self.assertEqual(request_json("GET", path, token=sibling_token)[0], 403)
+        for token in (self.sensor_token_a, self.admin_token):
+            self.assertEqual(request_json("GET", path, token=token)[0], 200)
+        with patch.object(main, "read_recent_traffic") as read_log:
+            for token in (self.sensor_token_b, sibling_token):
+                with self.subTest(token=token):
+                    self.assertEqual(request_json("GET", path, token=token)[0], 403)
+            read_log.assert_not_called()
         self.assertEqual(request_json("GET", path)[0], 401)
         self.assertEqual(request_json(
             "GET", "/sensors/99999/recent-flows", token=self.admin_token,

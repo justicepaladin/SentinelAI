@@ -52,7 +52,8 @@ try:
         update_sensor_telemetry,
         update_site_config,
     )
-    from .traffic_logging import AuditLogWriter, read_recent_traffic, resolve_log_dir
+    from .traffic_logging import (AuditLogWriter, derive_traffic_severity,
+                                  read_recent_traffic, resolve_log_dir)
 except ImportError:  # También permite iniciar Uvicorn desde SentinelAI-Backend.
     from auth import (AdminIdentity, SensorIdentity, get_authenticated_admin,
                       get_authenticated_reader, get_authenticated_sensor)
@@ -74,7 +75,8 @@ except ImportError:  # También permite iniciar Uvicorn desde SentinelAI-Backend
         update_sensor_telemetry,
         update_site_config,
     )
-    from traffic_logging import AuditLogWriter, read_recent_traffic, resolve_log_dir
+    from traffic_logging import (AuditLogWriter, derive_traffic_severity,
+                                 read_recent_traffic, resolve_log_dir)
 
 
 logger = logging.getLogger("sentinelai")
@@ -1091,19 +1093,6 @@ def _recent_flow_view(record: Mapping[str, Any], feature_names: Sequence[str] | 
         features = {(names[i] if names else f"feature_{i}"): value for i, value in enumerate(features)}
     else:
         features = {}
-    severity = record.get("severity")
-    if severity not in ("normal", "warning", "high", "critical"):
-        anomaly = record.get("anomaly")
-        if anomaly is None:
-            severity = None
-        elif record.get("critical"):
-            severity = "critical"
-        elif anomaly:
-            severity = "high"
-        elif record.get("unrecognized_device") or record.get("link_degraded"):
-            severity = "warning"
-        else:
-            severity = "normal"
     return RecentFlowView(
         timestamp=record.get("timestamp"),
         source_ip=record.get("source_ip"),
@@ -1112,7 +1101,7 @@ def _recent_flow_view(record: Mapping[str, Any], feature_names: Sequence[str] | 
         mse_score=record.get("mse_score"),
         anomaly=record.get("anomaly"),
         critical=record.get("critical"),
-        severity=severity,
+        severity=derive_traffic_severity(record),
         features=features,
     )
 

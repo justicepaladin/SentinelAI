@@ -15,7 +15,7 @@ import logging
 import os
 import tempfile
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -45,6 +45,18 @@ def resolve_log_dir() -> Path:
     """Directory used by ``AuditLogWriter`` when none is passed explicitly."""
 
     return Path(os.getenv("SENTINEL_LOG_DIR", DEFAULT_LOG_DIR)).expanduser()
+
+
+def derive_traffic_severity(record: Mapping[str, Any]) -> str:
+    """Classify a logged flow from its detection and operational flags."""
+
+    if record.get("critical"):
+        return "critical"
+    if record.get("anomaly"):
+        return "high"
+    if record.get("unrecognized_device") or record.get("link_degraded"):
+        return "warning"
+    return "normal"
 
 
 def _reverse_lines(path: Path, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
