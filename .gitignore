@@ -20,3 +20,4 @@
 # Salidas de ejecución
 *.log
 SentinelAI-Backend/logs/
+SentinelAI-Model/data_external/

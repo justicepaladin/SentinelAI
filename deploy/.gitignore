@@ -1,0 +1,3 @@
+# Secretos generados en el servidor: nunca versionar.
+.env.prod
+.sensor.env

@@ -1,0 +1,63 @@
+# Unidad systemd del backend FastAPI de SentinelAI.
+#
+# bootstrap_ec2.sh la instala en /etc/systemd/system/ reemplazando /opt/sentinelai
+# por la ruta real del repositorio.
+#
+# - 1 solo worker: los timers de cuarentena, el lock de iptables y la limitación
+#   de escrituras residen en memoria del proceso.
+# - El backend invoca `sudo -n iptables ...`. `sudo` no funciona con
+#   CapabilityBoundingSet=CAP_NET_ADMIN ni con NoNewPrivileges, así que el PATH
+#   antepone un shim `sudo` (instalado por el bootstrap) que solo reenvía
+#   `iptables` y lo ejecuta con la capacidad ambiente CAP_NET_ADMIN. El código del
+#   backend no se modifica.
+[Unit]
+Description=SentinelAI Backend (FastAPI/Uvicorn, 1 worker)
+Documentation=file:///opt/sentinelai/deploy/README.md
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=sentinelai
+Group=sentinelai
+WorkingDirectory=/opt/sentinelai/SentinelAI-Backend
+EnvironmentFile=/opt/sentinelai/deploy/.env.prod
+Environment=PATH=/usr/local/lib/sentinelai/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=TF_CPP_MIN_LOG_LEVEL=2
+Environment=HOME=/var/lib/sentinelai
+ExecStart=/opt/sentinelai/SentinelAI-Backend/.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8000 --workers 1
+Restart=on-failure
+RestartSec=5
+# La carga de TensorFlow + modelo puede tardar en una t3.medium.
+TimeoutStartSec=300
+LimitNOFILE=65536
+
+# Reglas iptables sin correr como root completo.
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+
+# Directorios gestionados por systemd (propiedad de sentinelai).
+LogsDirectory=sentinelai
+StateDirectory=sentinelai
+
+# Endurecimiento. No se activan MemoryDenyWriteExecute ni SystemCallFilter: TensorFlow los rompe.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+PrivateDevices=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+# AF_NETLINK es necesario para que iptables hable con netfilter.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

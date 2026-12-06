@@ -1,0 +1,34 @@
+# PostgreSQL de producción para SentinelAI (solo loopback, volumen persistente).
+#
+# Las credenciales se leen de deploy/.env.prod. Compose solo interpola
+# deploy/.env por defecto, por eso SIEMPRE se invoca con --env-file:
+#
+#   docker compose -f deploy/docker-compose.prod.yml --env-file deploy/.env.prod up -d
+#
+# El puerto se publica únicamente en 127.0.0.1: el backend corre en el mismo
+# host y PostgreSQL nunca queda expuesto a Internet (ni siquiera con el
+# Security Group abierto por error).
+name: sentinelai-prod
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: sentinel-postgres-prod
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?definir POSTGRES_USER en deploy/.env.prod}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?definir POSTGRES_PASSWORD en deploy/.env.prod}
+      POSTGRES_DB: ${POSTGRES_DB:?definir POSTGRES_DB en deploy/.env.prod}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - sentinel_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+volumes:
+  sentinel_pgdata:
