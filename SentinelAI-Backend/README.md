@@ -20,11 +20,10 @@ Editar `DATABASE_URL` en `.env`. Los archivos `../SentinelAI-Model/models/sentin
 python provision_sensor.py \
   --site-slug demo \
   --site-name Demo \
-  --sensor-name replay \
-  --threshold 0.000308
+  --sensor-name replay
 ```
 
-`provision_sensor.py` muestra `SENTINEL_SENSOR_TOKEN=...` una sola vez. Guardar ese valor en un lugar seguro; la tabla `sensors` conserva únicamente el hash SHA-256. Un segundo sensor puede registrarse con otro nombre en el mismo sitio. Omitir `--threshold` utiliza el umbral base `0.000308`. La respuesta activa está **deshabilitada por defecto** y el modo informativo está **habilitado por defecto**. Para una demo con firewall, usar `--active-response --disable-informative-only` en un sitio preparado para ejecutar `iptables`. El token se configura en Edge como `SENTINEL_SENSOR_TOKEN`, nunca en el `.env` del backend.
+`provision_sensor.py` muestra `SENTINEL_SENSOR_TOKEN=...` una sola vez. Guardar ese valor en un lugar seguro; la tabla `sensors` conserva únicamente el hash SHA-256. Un segundo sensor puede registrarse con otro nombre en el mismo sitio. En un sitio nuevo, omitir `--threshold` permite usar el umbral global P90. En un sitio existente se conserva la configuración. La respuesta activa está **deshabilitada por defecto** y el modo informativo está **habilitado por defecto**. Para una demo con firewall, usar `--active-response --disable-informative-only` en un sitio preparado para ejecutar `iptables`. El token se configura en Edge como `SENTINEL_SENSOR_TOKEN`, nunca en el `.env` del backend.
 
 Las operaciones administrativas requieren un token distinto del token del sensor. Generar un valor aleatorio de al menos 32 caracteres, guardar su SHA-256 hexadecimal en `SENTINEL_ADMIN_TOKEN_SHA256` dentro del `.env` del backend y conservar el token original fuera del repositorio. El backend compara los hashes en tiempo constante. Si no se configura, `PUT /sites/{site_id}/config` y la reversión manual responden 503. Un ejemplo para preparar el valor en una terminal local es `python -c 'import secrets; print(secrets.token_urlsafe(48))'` y luego `printf '%s' "$TOKEN_ADMIN" | sha256sum`.
 
@@ -61,14 +60,14 @@ Para la presentación completa, [start_demo.sh](../start_demo.sh) realiza los ch
 
 El Edge envía `Authorization: Bearer <token>`. Si falta o no corresponde a un sensor y sitio activos, la API devuelve HTTP 401; si PostgreSQL no permite autenticar, devuelve 503. El payload de `/ingest` contiene `source_ip`, `destination_ip`, `destination_port`, `features` y opcionalmente `link_degraded: true`. El scaler espera 78 características numéricas: un diccionario se alinea con `scaler.feature_names_in_`; una lista plana de 79 elementos puede incluir `Label` al final, que se descarta antes de inferir. La etiqueta real no participa de la predicción.
 
-Una detección anómala siempre se registra. `iptables` sólo se invoca si `active_response_enabled=true`, `informative_only_mode=false` y el enlace está sano. `link_degraded=true` en un flujo suspende la respuesta; si el campo se omite, se usa el último reporte explícito del sensor durante `SENTINEL_LINK_STATE_TTL_SECONDS` (120 segundos por defecto). Un heartbeat con enlace degradado también suspende las ingestas posteriores durante esa vigencia; `link_degraded=false` comunica la recuperación. La detección y el registro siguen activos. El inventario `known_devices` acepta IPs o CIDR y se normaliza a CIDR; una fuente RFC1918 o ULA fuera del inventario se marca como `unrecognized_device`, aun si su MSE no supera el umbral. Un inventario vacío trata toda fuente interna como desconocida. Las IPs de documentación y las públicas no se clasifican como dispositivos internos.
+Cada anomalía queda en `detection_alerts` y en el log JSONL de detecciones. Solo una alerta `critical` puede iniciar una cuarentena temporal. El backend invoca `iptables` si `active_response_enabled=true`, `informative_only_mode=false` y el enlace está sano. `link_degraded=true` en un flujo suspende la respuesta; si el campo se omite, se usa el último reporte explícito del sensor durante `SENTINEL_LINK_STATE_TTL_SECONDS` (120 segundos por defecto). Un heartbeat con enlace degradado también suspende las ingestas posteriores durante esa vigencia; `link_degraded=false` comunica la recuperación. La detección y el registro siguen activos. El inventario `known_devices` acepta IPs o CIDR y se normaliza a CIDR; una fuente RFC1918 o ULA fuera del inventario se marca como `unrecognized_device`, aun si su MSE no supera el umbral. Un inventario vacío trata toda fuente interna como desconocida. Las IPs de documentación y las públicas no se clasifican como dispositivos internos.
 
 Ejemplo de configuración, con `TOKEN_ADMIN` disponible sólo en la terminal operativa:
 
 ```bash
 curl -X PUT -H "Authorization: Bearer ${TOKEN_ADMIN}" \
   -H 'Content-Type: application/json' \
-  -d '{"custom_mse_threshold":0.000308,"active_response_enabled":true,"informative_only_mode":false,"known_devices":["192.168.1.0/24","10.0.0.8"]}' \
+  -d '{"custom_mse_threshold":null,"active_response_enabled":true,"informative_only_mode":false,"known_devices":["192.168.1.0/24","10.0.0.8"]}' \
   http://127.0.0.1:8000/sites/1/config
 ```
 
@@ -81,7 +80,19 @@ curl -H "Authorization: Bearer ${SENTINEL_SENSOR_TOKEN}" \
   http://127.0.0.1:8000/dashboard/state
 ```
 
-El MSE se compara con `site_configs.custom_mse_threshold` si existe; de lo contrario se usa `TAU = 0.000308`. La alerta crítica usa el mayor entre `SENTINEL_CRITICAL_MSE` y tres veces el umbral del sitio. Si PostgreSQL falla después de autenticar, el flujo y la decisión siguen en los logs locales y `/ingest` puede responder 200 con `dashboard_state_persisted=false`.
+### Umbrales de alerta y cuarentena
+
+El umbral de alerta del sitio es `custom_mse_threshold`. Si vale `null`, se usa P90 (`4.122895188629627e-05`). El umbral crítico es `max(SENTINEL_CRITICAL_MSE, 3 × umbral del sitio)`. El piso global predeterminado es P99.9 (`0.0014348300639540836`). La [evaluación de umbrales](../docs/threshold_justification.md) documenta la calibración.
+
+| MSE del flujo | Decisión |
+| --- | --- |
+| Menor o igual al umbral de alerta | Sin anomalía por MSE. El inventario y el enlace aún pueden generar advertencias. |
+| Mayor al umbral de alerta y menor al crítico | Alerta `high` sin cuarentena. |
+| Mayor o igual al umbral crítico | Alerta `critical`. Si la política permite la respuesta, cada cuarentena nueva genera un evento `APPLY` y se programa su reversión. |
+
+Al actualizar una instalación, los valores explícitos siguen vigentes. Para adoptar los valores predeterminados, quitá `SENTINEL_CRITICAL_MSE` del entorno y del archivo de configuración, reiniciá el backend y enviá `{"custom_mse_threshold":null}` a `PUT /sites/{site_id}/config` en los sitios que deban volver al umbral global.
+
+Si PostgreSQL falla después de autenticar, el flujo y la decisión siguen en los logs locales y `/ingest` puede responder 200 con `dashboard_state_persisted=false`.
 
 ## Persistencia
 
@@ -107,4 +118,4 @@ Con la API detenida y una copia de seguridad de PostgreSQL, ejecutar `python mig
 
 Para verificar: `../SentinelAI-Backend/.venv/bin/python -m unittest discover -s ../tests -v` desde `SentinelAI-Backend`, o ejecutar `SentinelAI-Backend/.venv/bin/python -m unittest discover -s tests -v` desde la raíz.
 
-El modelo compartido se evaluó con los siete CSV de CIC-IDS2017 no usados para entrenar. El resultado y la limitación de UNSW-NB15 están en la [documentación del proyecto](../docs/README.md#resultado-medido-en-los-csv-locales-completos).
+El modelo compartido se evaluó con los siete CSV de CIC-IDS2017 no usados para entrenar. El resultado y la limitación de UNSW-NB15 están en la [documentación del proyecto](../docs/README.md#referencia-con-el-p99-histórico-en-los-csv-completos).

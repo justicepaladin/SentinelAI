@@ -13,7 +13,9 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -44,6 +46,9 @@ from models import (  # noqa: E402
     Site,
     SiteConfig,
 )
+
+P90 = 4.122895188629627e-05
+P99_9 = 0.0014348300639540836
 
 
 async def _asgi_request(
@@ -157,6 +162,7 @@ class Api75Tests(unittest.TestCase):
         self.patches = [
             patch.object(auth, "SessionLocal", self.session_factory),
             patch.object(state_store, "SessionLocal", self.session_factory),
+            patch.object(main, "CRITICAL_FLOOR", main.DEFAULT_CRITICAL_FLOOR),
             patch.dict(
                 os.environ,
                 {"SENTINEL_ADMIN_TOKEN_SHA256": hashlib.sha256(self.admin_token.encode()).hexdigest()},
@@ -582,6 +588,74 @@ class Api75Tests(unittest.TestCase):
         with patch.object(main, "list_active_quarantines", side_effect=SQLAlchemyError("down")):
             self.assertEqual(request_json("GET", "/quarantines", token=self.admin_token)[0], 503)
 
+    def test_high_ingest_persists_alert_and_jsonl_without_firewall(self) -> None:
+        self.assertEqual(request_json(
+            "PUT", f"/sites/{self.site_a_id}/config", token=self.admin_token,
+            body={"active_response_enabled": True, "informative_only_mode": False},
+        )[0], 200)
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            closing(main.AuditLogWriter(directory)) as log,
+            patch.object(main.app.state, "audit_log", log),
+            patch.object(main, "_predict_mse", return_value=0.0001),
+            patch.object(main.subprocess, "run") as firewall,
+            patch.object(main, "_notify_and_release_quarantine") as release,
+        ):
+            status, result = request_json(
+                "POST", "/ingest", token=self.sensor_token_a, body=self._flow(),
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(result["anomaly"])
+            self.assertFalse(result["response_suspended"])
+            self.assertFalse(result["mitigation_applied"])
+            self.assertNotIn("failed", result["message"].lower())
+            firewall.assert_not_called()
+            release.assert_not_called()
+            (detection_file,) = Path(directory).glob("detection-*.log")
+            detection = json.loads(detection_file.read_text(encoding="utf-8"))
+            self.assertTrue(detection["active_response_enabled"])
+            self.assertEqual(detection["threshold"], P90)
+            self.assertEqual(detection["critical_threshold"], P99_9)
+            self.assertEqual(detection["severity"], "high")
+            self.assertFalse(detection["mitigation_applied"])
+
+        with self.session_factory() as db:
+            alert = db.scalars(select(DetectionAlert)).one()
+            self.assertEqual(alert.severity, "high")
+            self.assertFalse(alert.mitigation_applied)
+            self.assertIsNone(db.scalar(select(ActiveQuarantine)))
+            self.assertIsNone(db.scalar(select(MitigationEvent)))
+
+    def test_ingest_at_critical_floor_applies_firewall_and_records_apply(self) -> None:
+        self.assertEqual(request_json(
+            "PUT", f"/sites/{self.site_a_id}/config", token=self.admin_token,
+            body={"active_response_enabled": True, "informative_only_mode": False},
+        )[0], 200)
+        firewall = StatefulFirewall()
+        firewall.present = False
+        with (
+            patch.object(main, "_predict_mse", return_value=P99_9),
+            patch.object(main.subprocess, "run", side_effect=firewall),
+            patch.object(main, "_notify_and_release_quarantine") as release,
+        ):
+            status, result = request_json(
+                "POST", "/ingest", token=self.sensor_token_a, body=self._flow(),
+            )
+        self.assertEqual(status, 200)
+        self.assertTrue(result["anomaly"])
+        self.assertTrue(result["mitigation_applied"])
+        self.assertEqual(firewall.actions, ["-C", "-I"])
+        release.assert_awaited_once()
+        with self.session_factory() as db:
+            alert = db.scalars(select(DetectionAlert)).one()
+            self.assertEqual(alert.severity, "critical")
+            self.assertTrue(alert.mitigation_applied)
+            applied = db.scalars(select(MitigationEvent)).one()
+            self.assertEqual(applied.event_type, "APPLY")
+            self.assertEqual(applied.source_ip, alert.source_ip)
+            quarantine = db.get(ActiveQuarantine, (self.site_a_id, alert.source_ip))
+            self.assertEqual(quarantine.applied_event_id, applied.id)
+
     def test_authenticated_ingest_uses_updated_site_threshold_immediately(self) -> None:
         config_path = f"/sites/{self.site_a_id}/config"
         status, _ = request_json(
@@ -591,23 +665,23 @@ class Api75Tests(unittest.TestCase):
                   "informative_only_mode": False},
         )
         self.assertEqual(status, 200)
-        with patch.object(main, "_predict_mse", return_value=0.001), patch.object(
+        with patch.object(main, "_predict_mse", return_value=0.002), patch.object(
             main, "_quarantine_source_ip",
         ) as quarantine:
-            status, below_site_threshold = request_json(
+            status, at_site_threshold = request_json(
                 "POST", "/ingest", token=self.sensor_token_a, body=self._flow(),
             )
             self.assertEqual(status, 200)
-            self.assertFalse(below_site_threshold["anomaly"])
+            self.assertFalse(at_site_threshold["anomaly"])
             quarantine.assert_not_called()
 
         status, _ = request_json(
             "PUT", config_path, token=self.admin_token,
-            body={"custom_mse_threshold": 0.0004},
+            body={"custom_mse_threshold": 0.001},
         )
         self.assertEqual(status, 200)
-        with patch.object(main, "_predict_mse", return_value=0.001), patch.object(
-            main, "_quarantine_source_ip", return_value=(False, False),
+        with patch.object(main, "_predict_mse", return_value=0.002), patch.object(
+            main, "_quarantine_source_ip",
         ) as quarantine:
             status, above_site_threshold = request_json(
                 "POST", "/ingest", token=self.sensor_token_a, body=self._flow(),
@@ -615,10 +689,12 @@ class Api75Tests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertTrue(above_site_threshold["anomaly"])
             self.assertFalse(above_site_threshold["response_suspended"])
-            quarantine.assert_called_once()
+            quarantine.assert_not_called()
         self.assertEqual([entry["anomaly"] for entry in self.audit_log.traffic],
                          [False, True])
-        self.assertEqual(self.audit_log.detections[-1]["threshold"], 0.0004)
+        self.assertEqual(self.audit_log.detections[-1]["threshold"], 0.001)
+        self.assertEqual(self.audit_log.detections[-1]["critical_threshold"], 0.003)
+        self.assertEqual(self.audit_log.detections[-1]["severity"], "high")
 
     def test_telemetry_counts_ingest_and_heartbeat_with_exact_sensor_access(self) -> None:
         path = f"/sensors/{self.sensor_a_id}/telemetry"
@@ -641,7 +717,7 @@ class Api75Tests(unittest.TestCase):
         self.assertIsNotNone(beat["last_heartbeat_at"])
         self.assertIsNone(beat["last_ingest_at"])
 
-        with patch.object(main, "_predict_mse", return_value=0.0001):
+        with patch.object(main, "_predict_mse", return_value=P90):
             self.assertEqual(request_json(
                 "POST", "/ingest", token=self.sensor_token_a,
                 body=self._flow(link_degraded=False),
@@ -670,7 +746,7 @@ class Api75Tests(unittest.TestCase):
         flow_without_report = self._flow()
         flow_without_report.pop("link_degraded")
 
-        with patch.object(main, "_predict_mse", return_value=0.0001):
+        with patch.object(main, "_predict_mse", return_value=P90):
             status, baseline = request_json(
                 "POST", "/ingest", token=self.sensor_token_a,
                 body=flow_without_report,
@@ -694,7 +770,7 @@ class Api75Tests(unittest.TestCase):
         self.assertIsNotNone(degraded_heartbeat["last_heartbeat_at"])
         self.assertIsNotNone(degraded_heartbeat["last_link_report_at"])
 
-        with patch.object(main, "_predict_mse", return_value=0.0005), patch.object(
+        with patch.object(main, "_predict_mse", return_value=P99_9), patch.object(
             main, "_quarantine_source_ip",
         ) as firewall:
             status, degraded_ingest = request_json(
@@ -715,7 +791,7 @@ class Api75Tests(unittest.TestCase):
                          degraded_heartbeat["last_link_report_at"])
         self.assertTrue(after_degraded_ingest["last_link_degraded"])
 
-        with patch.object(main, "_predict_mse", return_value=0.0005), patch.object(
+        with patch.object(main, "_predict_mse", return_value=P99_9), patch.object(
             main, "_quarantine_source_ip", return_value=(False, False),
         ) as firewall:
             status, recovered_ingest = request_json(
@@ -741,7 +817,7 @@ class Api75Tests(unittest.TestCase):
             "PUT", config_path, token=self.admin_token,
             body={"informative_only_mode": False, "active_response_enabled": True},
         )[0], 200)
-        with patch.object(main, "_predict_mse", return_value=0.0005), patch.object(
+        with patch.object(main, "_predict_mse", return_value=P99_9), patch.object(
             main, "_quarantine_source_ip", return_value=(False, False),
         ) as quarantine:
             status, normal = request_json(
@@ -752,7 +828,7 @@ class Api75Tests(unittest.TestCase):
             self.assertFalse(normal["response_suspended"])
             quarantine.assert_called_once()
 
-        with patch.object(main, "_predict_mse", return_value=0.0005), patch.object(
+        with patch.object(main, "_predict_mse", return_value=P99_9), patch.object(
             main, "_quarantine_source_ip",
         ) as quarantine:
             status, degraded = request_json(
@@ -769,7 +845,7 @@ class Api75Tests(unittest.TestCase):
             "PUT", config_path, token=self.admin_token,
             body={"informative_only_mode": True},
         )[0], 200)
-        with patch.object(main, "_predict_mse", return_value=0.0005), patch.object(
+        with patch.object(main, "_predict_mse", return_value=P99_9), patch.object(
             main, "_quarantine_source_ip",
         ) as quarantine:
             status, informative = request_json(
@@ -794,7 +870,7 @@ class Api75Tests(unittest.TestCase):
             "PUT", f"/sites/{self.site_a_id}/config", token=self.admin_token,
             body={"known_devices": ["10.10.0.0/24"]},
         )[0], 200)
-        with patch.object(main, "_predict_mse", return_value=0.0001), patch.object(
+        with patch.object(main, "_predict_mse", return_value=P90), patch.object(
             main, "_quarantine_source_ip",
         ) as quarantine:
             status, unknown = request_json(
@@ -1029,7 +1105,7 @@ class Api75Tests(unittest.TestCase):
         background = BackgroundTasks()
         firewall = StatefulFirewall()
         firewall.present = False
-        with patch.object(main, "_predict_mse", return_value=0.0005), patch.object(
+        with patch.object(main, "_predict_mse", return_value=P99_9), patch.object(
             main.subprocess, "run", side_effect=firewall,
         ), patch.object(
             main, "record_detection_state", side_effect=SQLAlchemyError("commit failed"),
@@ -1085,7 +1161,7 @@ class Api75Tests(unittest.TestCase):
                 second_result = main.ingest(flow, request, second_background, sensor)
             return result
 
-        with patch.object(main, "_predict_mse", return_value=0.0005), patch.object(
+        with patch.object(main, "_predict_mse", return_value=P99_9), patch.object(
             main.subprocess, "run", side_effect=firewall,
         ), patch.object(
             main, "_record_alert_and_response", side_effect=interleave_after_helper,

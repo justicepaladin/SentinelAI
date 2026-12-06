@@ -8,6 +8,8 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 try:
     from fastapi import FastAPI
@@ -44,6 +46,35 @@ class BenchmarkArithmeticTests(unittest.TestCase):
         })
         with self.assertRaises(ValueError):
             benchmark_rnf.split_requests(2)
+
+    def test_probe_exceeds_p999_and_effective_site_cutoff(self) -> None:
+        p999 = 0.0014348300639540836
+        for configured_cutoff in (p999 / 2, p999 * 2):
+            with self.subTest(configured_cutoff=configured_cutoff):
+                required = max(p999, configured_cutoff)
+                backend = SimpleNamespace(
+                    DEFAULT_THRESHOLD=4.122895188629627e-05,
+                    DEFAULT_CRITICAL_FLOOR=p999,
+                    critical_threshold_for=Mock(return_value=configured_cutoff),
+                    _predict_mse=Mock(side_effect=[0.001, required, required * 2]),
+                )
+                features, score = benchmark_rnf.choose_anomalous_features(
+                    backend, object(), SimpleNamespace(n_features_in_=78)
+                )
+                backend.critical_threshold_for.assert_called_once_with(backend.DEFAULT_THRESHOLD)
+                self.assertEqual(len(features), 78)
+                self.assertGreater(score, required)
+
+    def test_gate_requires_active_firewall_and_informative_suspension(self) -> None:
+        latency = benchmark_rnf.summarize_ns([1_000_000])
+        with self.assertRaisesRegex(RuntimeError, "simulated firewall calls"):
+            benchmark_rnf.validate_scenario(
+                benchmark_rnf.ScenarioResult("active", latency, 1, 0, 0)
+            )
+        with self.assertRaisesRegex(RuntimeError, "suspended responses"):
+            benchmark_rnf.validate_scenario(
+                benchmark_rnf.ScenarioResult("informative_only", latency, 1, 0, 0)
+            )
 
     def test_gate_rejects_firewall_calls_during_degradation(self) -> None:
         result = benchmark_rnf.ScenarioResult(
@@ -112,7 +143,7 @@ class BenchmarkTransportTests(unittest.TestCase):
         cases = [
             benchmark_rnf.ScenarioResult("active", stats, 2, 2, 0, (1_000_000, 2_000_000)),
             benchmark_rnf.ScenarioResult("degraded_link", stats, 2, 0, 2, (1_000_000, 2_000_000)),
-            benchmark_rnf.ScenarioResult("informative_only", stats, 2, 0, 0, (1_000_000, 2_000_000)),
+            benchmark_rnf.ScenarioResult("informative_only", stats, 2, 0, 2, (1_000_000, 2_000_000)),
         ]
         environment = {
             "timestamp_utc": "2026-10-18T12:00:00+00:00",

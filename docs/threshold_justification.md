@@ -2,7 +2,7 @@
 
 ## Diseño de la evaluación
 
-El autoencoder y el scaler congelados de SentinelAI reconstruyeron los flujos de CIC-IDS2017. Los percentiles y la regla μ + 3σ se calcularon exclusivamente con el MSE de los flujos benignos del lunes. El P99 desplegado conserva su valor histórico de `0.000308`. Los siete archivos de martes a viernes quedaron fuera de la calibración y aportan las etiquetas para medir detección y falsas alarmas.
+El autoencoder y el scaler congelados de SentinelAI reconstruyeron los flujos de CIC-IDS2017. Los percentiles y la regla μ + 3σ se calcularon exclusivamente con el MSE de los flujos benignos del lunes. La etiqueta «P99 desplegado» identifica el umbral histórico de `0.000308` para comparar resultados. Los siete archivos de martes a viernes quedaron fuera de la calibración y aportan las etiquetas para medir detección y falsas alarmas.
 
 - El lunes (`Monday-WorkingHours.pcap_ISCX.csv`) aportó 529,481 benignos válidos. Se excluyeron 0 ataques y 437 filas inválidas.
 - La evaluación reunió 1,741,839 benignos y 556,556 ataques válidos. El número de filas inválidas descartadas fue 2,430. La prevalencia observada de ataques fue del 24.21 %.
@@ -58,7 +58,7 @@ Se ejemplifica la política con P90 para informar y P99.9 para bloquear. En la c
 - Con P90 se detectan 387,873 ataques (recall 69.69 %) y se marcan 270,370 benignos (FPR 15.52 %). Frente al P99 desplegado, con recall 48.97 %, el cambio es de +115,334 ataques detectados y +196,506 falsas alertas.
 - Superan o igualan P99.9 221,683 ataques (39.83 % de todos los ataques) y 47,053 benignos (FPR crítica 2.70 %). De los falsos positivos de P90, la fracción que también alcanzaría el bloqueo es 17.40 %. Quedarían solo como informativos 166,190 ataques y 223,317 benignos.
 
-La unidad de evaluación es el flujo. La política propuesta reserva el bloqueo para el corte crítico. En el backend actual, con la respuesta activa habilitada y sin suspensión, cualquier anomalía puede poner una IP en cuarentena. La severidad emplea el máximo entre el piso crítico configurado y tres veces el umbral del sitio. Los conteos de esta simulación miden flujos candidatos a la acción.
+La unidad de evaluación es el flujo. El backend registra las alertas `high` y `critical`. Solo las críticas pueden iniciar una cuarentena, con respuesta activa habilitada, modo informativo desactivado y enlace sin degradación. El corte crítico es el mayor entre el piso configurado y tres veces el umbral del sitio. La simulación cuenta flujos candidatos al bloqueo, que pueden compartir una misma IP.
 
 ## Desglose por archivo y familia de ataque
 

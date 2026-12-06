@@ -6,16 +6,16 @@ La rama `75` parte de `new-fix-50`, que reunió la demo con notificaciones de Te
 
 ## 1. Qué hace el proyecto
 
-SentinelAI es un prototipo de IDPS distribuido. Cada proceso *Edge* envía características numéricas de flujos de red a una API FastAPI con el token de un sensor registrado. El backend identifica su sitio, aplica el `MinMaxScaler` y el autoencoder de TensorFlow compartidos, calcula el error cuadrático medio de reconstrucción (MSE) y compara el resultado con el umbral configurado para ese sitio (`0.000308` si no hay override). La respuesta activa con `iptables` se habilita por sitio; cuando está activa, la demo puede aislar la IP temporalmente y avisar por Telegram. Prometheus puede consultar métricas de inferencia.
+SentinelAI es un prototipo de IDPS distribuido. Cada proceso *Edge* envía características numéricas de flujos de red a una API FastAPI con el token de un sensor registrado. El backend identifica su sitio, aplica el `MinMaxScaler` y el autoencoder compartidos y calcula el error cuadrático medio de reconstrucción (MSE). Superar el umbral del sitio genera una alerta. Por defecto se usa P90 (`4.122895188629627e-05`). Solo una alerta crítica puede activar la cuarentena temporal y el aviso por Telegram. Prometheus puede consultar métricas de inferencia.
 
 ```text
 Extractor o CSV → Edge con token → POST /ingest → autenticar sensor y sitio
                                               → validar 78 características
                                               → scaler y autoencoder compartidos
-                                              → MSE > umbral del sitio
+                                              → clasificación por MSE, inventario y enlace
                                               ├─ registro local rotativo
                                               ├─ alertas, telemetría y eventos en PostgreSQL
-                                              └─ respuesta activa + modo no informativo + enlace sano → iptables/Telegram
+                                              └─ alerta crítica + respuesta activa + modo no informativo + enlace sano → iptables/Telegram
 ```
 
 El replay usa datos ya procesados de CIC-IDS2017. No captura paquetes de red en vivo. Las direcciones IP de la demo se construyen para mostrar el bloqueo, y no provienen del CSV de características.
@@ -89,11 +89,10 @@ Estas credenciales son exclusivamente locales. En una base nueva, registrar un s
 python provision_sensor.py \
   --site-slug demo \
   --site-name Demo \
-  --sensor-name replay \
-  --threshold 0.000308
+  --sensor-name replay
 ```
 
-El script muestra `SENTINEL_SENSOR_TOKEN=...` **una sola vez**. Guardar el valor fuera del repositorio: PostgreSQL conserva únicamente su SHA-256 y no permite recuperarlo en texto. `--threshold` define el umbral MSE de ese sitio; si se omite, se usa el valor base desplegado. La respuesta activa está deshabilitada por defecto y el modo informativo está habilitado por defecto. Para una demo con bloqueo, usar `--active-response --disable-informative-only`. Para bases previas, aplicar las migraciones descritas abajo.
+El script muestra `SENTINEL_SENSOR_TOKEN=...` **una sola vez**. Guardar el valor fuera del repositorio: PostgreSQL conserva únicamente su SHA-256 y no permite recuperarlo en texto. El parámetro `--threshold` define el umbral de alerta del sitio. Si se omite, los sitios nuevos usan P90 y los existentes conservan su configuración. La respuesta activa está deshabilitada por defecto y el modo informativo está habilitado por defecto. Para una demo con bloqueo, usar `--active-response --disable-informative-only`. Para bases previas, aplicar las migraciones descritas abajo.
 
 Desde `SentinelAI-Backend`, con el entorno virtual activo, iniciar:
 
@@ -323,7 +322,7 @@ Usar rutas absolutas y un usuario con acceso de lectura/escritura al directorio.
 
 El notebook `SentinelAI-Model/01_Exploracion_Dataset.ipynb` carga el lunes de CIC-IDS2017, quita espacios de nombres de columnas, reemplaza infinitos por nulos y descarta filas incompletas. Excluye `Label`, ajusta un `MinMaxScaler` y entrena el autoencoder para reconstruir esos flujos. La red densa tiene capas de 64, 32 y 16 unidades en el codificador y 32, 64 y una salida sigmoide en el decodificador; entrena 15 épocas con pérdida MSE y `validation_split=0.1`.
 
-El notebook aplica ese mismo scaler al miércoles sin volver a ajustarlo, calcula el MSE por flujo y obtiene un umbral a partir del percentil 99 del MSE benigno de entrenamiento. El valor `TAU = 0.000308` quedó como **valor base** en `SentinelAI-Backend/main.py`; cada sitio puede configurarse con otro umbral positivo. Todos los sitios usan los mismos artefactos `.h5` y scaler, que esperan 78 entradas. El modelo debe corresponder a ese scaler. El resultado OOD documentado abajo evalúa el valor base, no cada configuración específica de sitio.
+El notebook aplica ese mismo scaler al miércoles y calcula el MSE por flujo. El P99 del MSE benigno de entrenamiento dio el umbral histórico `0.000308` de la evaluación OOD que se presenta abajo. La rama `90` usa [P90 y P99.9](threshold_justification.md) por defecto. Todos los sitios comparten el modelo y su scaler de 78 entradas.
 
 La evaluación anterior cubría principalmente el escenario de la demo. El F1 de 0,97 informado en esa entrega no demuestra que el modelo generalice a otros días, tipos de ataque o redes. Tampoco es apropiado usar etiquetas de un conjunto de prueba para reajustar el umbral que se pretende evaluar. Por eso esta entrega añade una evaluación por día de CIC-IDS2017 y una prueba fuera de distribución (OOD) con UNSW-NB15 cuando exista un mapeo explícito y válido de características.
 
@@ -338,7 +337,7 @@ python SentinelAI-Model/evaluate_ood.py \
   --output-dir SentinelAI-Model/reports/ood
 ```
 
-El script usa por defecto `sentinel_model.h5`, `sentinel_scaler.save` y el umbral desplegado `0.000308`, sin volver a ajustar ninguno. Recorre los CSV por partes para controlar memoria y excluye el lunes del conjunto de evaluación porque se utilizó para ajustar el scaler y entrenar el modelo. `--include-training-day` permite mostrarlo únicamente como referencia contaminada, fuera del agregado de días no vistos. `--sample-fraction` y `--seed` permiten una corrida exploratoria reproducible; para el resultado de la entrega, usar el valor predeterminado `--sample-fraction 1.0`.
+El script usa por defecto `sentinel_model.h5`, `sentinel_scaler.save` y el umbral histórico `0.000308`, sin volver a ajustar ninguno. Recorre los CSV por partes para controlar memoria y excluye el lunes del conjunto de evaluación porque se utilizó para ajustar el scaler y entrenar el modelo. `--include-training-day` permite mostrarlo únicamente como referencia contaminada, fuera del agregado de días no vistos. `--sample-fraction` y `--seed` permiten una corrida exploratoria reproducible; para el resultado de la entrega, usar el valor predeterminado `--sample-fraction 1.0`.
 
 Para datos externos, el CSV debe contener las 78 variables que espera el scaler, con la misma definición y unidades, y una columna `label` binaria (`0` benigno, `1` ataque). Si los nombres cambian pero las variables son realmente equivalentes, `--external-feature-map` acepta un JSON que mapea **cada** nombre CIC esperado a su columna externa. Ejemplo de invocación después de verificar ese contrato:
 
@@ -375,7 +374,7 @@ El validador informa, por conjunto y en agregado, soporte de ambas clases, preci
 
 **Compatibilidad de dominios:** CIC-IDS2017 y UNSW-NB15 no comparten de forma directa las 78 variables de entrada del artefacto actual. La evaluación externa sólo es válida si se proporciona una transformación reproducible que produzca exactamente las variables del scaler, con mismas unidades y semántica. Rellenar columnas ausentes con ceros o renombrarlas por posición fabricaría un resultado. Si no se dispone de esa correspondencia, el informe debe indicar que UNSW-NB15 no pudo evaluarse en condiciones comparables.
 
-### Referencia con el umbral desplegado en los CSV completos
+### Referencia con el P99 histórico en los CSV completos
 
 Se ejecutó `evaluate_ood.py` con el modelo y scaler locales, `--sample-fraction 1.0` y el umbral congelado `0.000308`. De 2.300.825 filas de los siete CSV de martes a viernes, 2.430 tenían entradas inválidas y se evaluaron **2.298.395**. El lunes quedó fuera porque participó del entrenamiento. La tabla resume las matrices de confusión completas; TN/FP/FN/TP usan el orden definido arriba.
 
@@ -390,7 +389,7 @@ Se ejecutó `evaluate_ood.py` con el modelo y scaler locales, `--sample-fraction
 | Viernes, PortScan | 286.096 | 125.602 | 1.690 | 127.302 | 31.502 | 0,3282 |
 | **Agregado de días no vistos** | **2.298.395** | **1.667.975** | **73.864** | **284.017** | **272.539** | **0,6037** |
 
-En el agregado, la precisión fue **0,7868** y el recall **0,4897**. El F1 de **0,97** comunicado para la muestra acotada de la entrega anterior no se reprodujo al evaluar todos los flujos: incluso el miércoles completo dio **0,7752**. El comportamiento depende mucho del tipo de tráfico: el martes detectó 9 de 13.832 ataques; en el jueves de Infiltration sólo había 36 ataques y hubo 26.959 falsos positivos, de modo que ese F1 requiere leer también el soporte y la matriz. Estos resultados muestran una limitación real de generalización de los artefactos y umbral actuales; por sí solos no identifican una única causa, como sobreajuste, deriva de distribución o diferencias de clases.
+En el agregado, la precisión fue **0,7868** y el recall **0,4897**. El F1 de **0,97** comunicado para la muestra acotada de la entrega anterior no se reprodujo al evaluar todos los flujos: incluso el miércoles completo dio **0,7752**. El comportamiento depende mucho del tipo de tráfico: el martes detectó 9 de 13.832 ataques; en el jueves de Infiltration sólo había 36 ataques y hubo 26.959 falsos positivos, de modo que ese F1 requiere leer también el soporte y la matriz. Estos resultados muestran una limitación real de generalización de los artefactos con el umbral histórico; por sí solos no identifican una única causa, como sobreajuste, deriva de distribución o diferencias de clases.
 
 Los valores exactos y parámetros de esta corrida se guardaron en el directorio local `SentinelAI-Model/reports/ood-full/`. La evaluación externa con UNSW-NB15 queda pendiente de disponer de flujos compatibles con las 78 características del modelo.
 
@@ -411,7 +410,7 @@ En la simulación, 47.053 de esas 270.370 falsas alertas escalarían a bloqueo c
 | `SENTINEL_LOG_DIR` | Directorio de logs; por defecto `SentinelAI-Backend/logs`. |
 | `SENTINEL_LOG_MAX_BYTES` | Tamaño máximo de un segmento; por defecto `52428800` bytes (50 MiB). |
 | `SENTINEL_ARCHIVE_DIR` | Destino de archivos comprimidos; por defecto subdirectorio `archive` de los logs. |
-| `SENTINEL_CRITICAL_MSE` | Piso global de alerta crítica; se usa el mayor entre este valor (por defecto `3 × TAU`) y tres veces el umbral del sitio. |
+| `SENTINEL_CRITICAL_MSE` | Piso crítico global, por defecto P99.9 (`0.0014348300639540836`). Se usa el mayor entre este valor y tres veces el umbral del sitio. |
 | `SENTINEL_QUARANTINE_SECONDS` | Duración de la cuarentena; por defecto 60 segundos. |
 | `SENTINEL_ALERT_TTL_HOURS` | Vigencia de alerta crítica; por defecto 24 horas. |
 | `SENTINEL_ALERT_UPDATE_SECONDS` | Intervalo mínimo entre actualizaciones de una misma alerta crítica; por defecto 300 segundos. |

@@ -249,8 +249,8 @@ def render_report(
         "",
         "El autoencoder y el scaler congelados de SentinelAI reconstruyeron los flujos "
         "de CIC-IDS2017. Los percentiles y la regla μ + 3σ se calcularon exclusivamente "
-        "con el MSE de los flujos benignos del lunes. El P99 desplegado conserva su "
-        f"valor histórico de `{DEPLOYED_THRESHOLD}`. Los siete archivos de martes a viernes "
+        "con el MSE de los flujos benignos del lunes. La etiqueta «P99 desplegado» identifica "
+        f"el umbral histórico de `{DEPLOYED_THRESHOLD}` para comparar resultados. Los siete archivos de martes a viernes "
         "quedaron fuera de la calibración y aportan las etiquetas para medir detección y falsas alarmas.",
         "",
         f"- El lunes (`{monday.name}`) aportó {calibration_counts.benign_rows:,} benignos válidos. "
@@ -327,11 +327,11 @@ def render_report(
         lines.append("P90 y P99.9 coinciden para esta calibración. La pareja requiere dos cortes distintos.")
     lines.extend([
         "",
-        "La unidad de evaluación es el flujo. La política propuesta reserva el bloqueo para "
-        "el corte crítico. En el backend actual, con la respuesta activa habilitada y sin suspensión, "
-        "cualquier anomalía puede poner una IP en cuarentena. La severidad emplea el máximo "
-        "entre el piso crítico configurado y tres veces el umbral del sitio. Los conteos de "
-        "esta simulación miden flujos candidatos a la acción.",
+        "La unidad de evaluación es el flujo. El backend registra las alertas `high` y `critical`. "
+        "Solo las críticas pueden iniciar una cuarentena, con respuesta activa habilitada, "
+        "modo informativo desactivado y enlace sin degradación. El corte crítico es el mayor "
+        "entre el piso configurado y tres veces el umbral del sitio. La simulación cuenta "
+        "flujos candidatos al bloqueo, que pueden compartir una misma IP.",
         "",
         "## Desglose por archivo y familia de ataque",
         "",

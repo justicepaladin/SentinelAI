@@ -9,7 +9,9 @@ de preparación y ejecución está en el [`README` principal](../README.md).
 `evaluate_ood.py` evalúa el **modelo y scaler ya entrenados**, sin volver a
 ajustarlos. Lee los CSV por bloques, transforma las 78 columnas en el orden de
 `scaler.feature_names_in_`, descarta flujos con valores no numéricos o infinitos
-y aplica por defecto el umbral MSE `0.000308` que usa el backend. Cada archivo produce
+y conserva por defecto el umbral histórico P99 (`0.000308`). Para evaluar los
+valores actuales del backend, usá `--threshold 4.122895188629627e-05` y
+`--critical-threshold 0.0014348300639540836`. Cada archivo produce
 TN, FP, FN, TP, precisión, recall, F1 y tasa de falsos positivos. También
 produce un agregado de los días de CIC que no participaron en el entrenamiento.
 Cuando un archivo no contiene ataques evaluables, recall y F1 quedan vacíos
@@ -18,7 +20,7 @@ porque no se pueden estimar para esa muestra.
 El notebook original ajustó `MinMaxScaler` y entrenó el autoencoder con **todo
 el lunes**. Por eso el evaluador excluye ese día por defecto. Con
 `--include-training-day` aparece como referencia contaminada, separada del
-agregado de prueba. El umbral desplegado también se calculó con errores de
+agregado de prueba. El umbral histórico también se calculó con errores de
 reconstrucción del lunes; el script nunca lo recalibra con los días de prueba.
 Esto permite medir generalización de los artefactos actuales, pero no convierte
 al lunes en validación independiente.
@@ -115,7 +117,7 @@ python -m unittest discover -s SentinelAI-Model/tests -v
 `threshold_analysis.py` calcula los percentiles P80, P85, P90, P95, P97, P98,
 P99, P99.5 y P99.9 y la regla `μ + 3σ` sobre el MSE benigno del lunes. Mide
 recall, precisión, FPR y F1 en los siete archivos de martes a viernes, e incluye
-el umbral desplegado como referencia. Para el bloqueo evalúa P99.5, P99.9,
+el P99 histórico como referencia. Para el bloqueo evalúa P99.5, P99.9,
 `μ + 3σ` y el triple de P90, P95 y P97. El lunes también se usó para entrenar
 el modelo y ajustar el scaler, por lo que la FPR fuera de muestra se estima
 con los benignos de los días restantes.

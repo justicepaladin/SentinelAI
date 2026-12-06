@@ -182,10 +182,13 @@ def import_backend() -> Any:
 
 
 def choose_anomalous_features(backend: Any, model: Any, scaler: Any) -> tuple[list[float], float]:
-    """Pick a deterministic synthetic vector detected by the loaded artifacts."""
+    """Exceed both P99.9 and the effective cutoff for the benchmark's default site."""
 
     width = int(scaler.n_features_in_)
-    required = max(backend.TAU, backend.CRITICAL_MSE)
+    required = max(
+        backend.DEFAULT_CRITICAL_FLOOR,
+        backend.critical_threshold_for(backend.DEFAULT_THRESHOLD),
+    )
     for value in (0.1, 0.2, 0.5, 1.0):
         features = [value] * width
         try:
@@ -195,7 +198,7 @@ def choose_anomalous_features(backend: Any, model: Any, scaler: Any) -> tuple[li
         if math.isfinite(score) and score > required:
             return features, score
     raise RuntimeError(
-        "The trained model did not classify any fixed synthetic probe as critical; "
+        f"No fixed synthetic probe exceeded the required critical MSE ({required}); "
         "provide a model-compatible anomalous fixture before benchmarking"
     )
 
@@ -228,15 +231,16 @@ def validate_scenario(result: ScenarioResult) -> None:
             f"active: expected {expected} simulated firewall calls, "
             f"got {result.firewall_calls}"
         )
-    if result.name in ("degraded_link", "informative_only") and result.firewall_calls:
-        raise RuntimeError(
-            f"{result.name}: expected zero firewall calls, got {result.firewall_calls}"
-        )
-    if result.name == "degraded_link" and result.suspended_responses != expected:
-        raise RuntimeError(
-            f"degraded_link: expected {expected} suspended responses, "
-            f"got {result.suspended_responses}"
-        )
+    if result.name in ("degraded_link", "informative_only"):
+        if result.firewall_calls:
+            raise RuntimeError(
+                f"{result.name}: expected zero firewall calls, got {result.firewall_calls}"
+            )
+        if result.suspended_responses != expected:
+            raise RuntimeError(
+                f"{result.name}: expected {expected} suspended responses, "
+                f"got {result.suspended_responses}"
+            )
 
 
 def combine_scenarios(cases: list[ScenarioResult]) -> LatencyStats:
@@ -285,6 +289,8 @@ async def measure_scenario(
             if not response.get("anomaly") or audit.detection_count != before_detection + 1:
                 raise RuntimeError(f"{name}: anomaly was not detected and logged")
             logged = audit.last_detection or {}
+            if logged.get("severity") != "critical":
+                raise RuntimeError(f"{name}: expected a critical detection for the benchmark probe")
             if name == "degraded_link" and not (
                 logged.get("link_degraded") and logged.get("response_suspended")
             ):
@@ -463,11 +469,11 @@ def render_markdown(
             "## Método y alcance",
             "",
             "Se usaron el scaler y el autoencoder entrenados, sin reemplazar la inferencia. "
-            "El vector de prueba fue sintético y determinista: "
-            f"{environment['probe_value_per_feature']} en cada una de las 78 entradas; "
-            f"su MSE fue {environment['probe_mse']:.9g}. "
-            "Se eligió un vector que supera el umbral crítico para verificar "
-            "la ruta de detección y las tres políticas de respuesta.",
+            "El vector sintético usó el valor "
+            f"{environment['probe_value_per_feature']} en cada una de las 78 entradas. "
+            f"Su MSE de {environment['probe_mse']:.9g} supera tanto P99.9 como el umbral "
+            "crítico efectivo del sitio. En los tres modos se verificó que cada "
+            "petición generara una alerta de severidad `critical`.",
             "",
             "Cada POST pasó por el stack ASGI de FastAPI en el mismo proceso; "
             "la serialización del request se hizo antes del cronómetro. "

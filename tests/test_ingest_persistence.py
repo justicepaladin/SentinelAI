@@ -36,6 +36,7 @@ class IngestPersistenceTests(unittest.TestCase):
         main.app.state.scaler = object()
         main.app.state.audit_log = MemoryAuditLog()
         main._CRITICAL_WRITE_CACHE.clear()
+        self.critical_mse = main.critical_threshold_for(main.DEFAULT_THRESHOLD)
         self.telemetry_patch = patch.object(main, "update_sensor_telemetry")
         self.telemetry_patch.start()
         self.addCleanup(self.telemetry_patch.stop)
@@ -70,7 +71,7 @@ class IngestPersistenceTests(unittest.TestCase):
 
     def test_anomaly_writes_one_state_snapshot_not_raw_flow(self) -> None:
         background = BackgroundTasks()
-        with patch.object(main, "_predict_mse", return_value=0.001), patch.object(
+        with patch.object(main, "_predict_mse", return_value=self.critical_mse), patch.object(
             main, "_quarantine_source_ip", return_value=(True, True)
         ), patch.object(main, "record_detection_state") as persist:
             result = main.ingest(self.flow, self.request, background, self.sensor)
@@ -89,7 +90,7 @@ class IngestPersistenceTests(unittest.TestCase):
         self.assertNotIn("features", kwargs)
 
     def test_postgres_outage_keeps_detection_in_local_log(self) -> None:
-        with patch.object(main, "_predict_mse", return_value=0.001), patch.object(
+        with patch.object(main, "_predict_mse", return_value=self.critical_mse), patch.object(
             main, "_quarantine_source_ip", return_value=(True, True)
         ), patch.object(
             main, "record_detection_state", side_effect=SQLAlchemyError("offline")

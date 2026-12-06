@@ -79,7 +79,16 @@ except ImportError:  # También permite iniciar Uvicorn desde SentinelAI-Backend
 
 logger = logging.getLogger("sentinelai")
 
-TAU = 0.000308
+# Percentiles del MSE benigno de calibración (docs/threshold_justification.md).
+DEFAULT_THRESHOLD = 4.122895188629627e-05  # P90
+DEFAULT_CRITICAL_FLOOR = 0.0014348300639540836  # P99.9
+CRITICAL_FLOOR = float(os.getenv("SENTINEL_CRITICAL_MSE", str(DEFAULT_CRITICAL_FLOOR)))
+if not math.isfinite(CRITICAL_FLOOR) or CRITICAL_FLOOR <= DEFAULT_THRESHOLD:
+    raise ValueError("SENTINEL_CRITICAL_MSE must be finite and greater than DEFAULT_THRESHOLD")
+
+
+def critical_threshold_for(site_threshold: float) -> float:
+    return max(CRITICAL_FLOOR, 3 * site_threshold)
 
 
 def _positive_int_setting(name: str, default: int) -> int:
@@ -89,9 +98,6 @@ def _positive_int_setting(name: str, default: int) -> int:
     return value
 
 
-CRITICAL_MSE = float(os.getenv("SENTINEL_CRITICAL_MSE", str(TAU * 3)))
-if not math.isfinite(CRITICAL_MSE) or CRITICAL_MSE <= TAU:
-    raise ValueError("SENTINEL_CRITICAL_MSE must be finite and greater than TAU")
 QUARANTINE_SECONDS = _positive_int_setting("SENTINEL_QUARANTINE_SECONDS", 60)
 ALERT_TTL_HOURS = _positive_int_setting("SENTINEL_ALERT_TTL_HOURS", 24)
 ALERT_UPDATE_SECONDS = _positive_int_setting("SENTINEL_ALERT_UPDATE_SECONDS", 300)
@@ -797,7 +803,7 @@ async def _notify_and_release_quarantine(
 
 def _record_alert_and_response(
     *, sensor: SensorIdentity, flow: NetworkFlow, mse_score: float,
-    anomaly: bool, critical: bool, severity: str, unrecognized_device: bool,
+    anomaly: bool, severity: str, unrecognized_device: bool,
     link_degraded: bool, response_suspended: bool,
 ) -> tuple[bool, bool, bool, int | None, object | None]:
     """Serialize firewall insertion and its APPLY event within one API worker."""
@@ -806,7 +812,8 @@ def _record_alert_and_response(
     is_new = False
     applied_event_id = None
     generation = None
-    active_response = anomaly and sensor.active_response_enabled and not response_suspended
+    critical = severity == "critical"
+    active_response = critical and sensor.active_response_enabled and not response_suspended
     guard = _FIREWALL_LOCK if active_response else nullcontext()
     with guard:
         if active_response:
@@ -1288,8 +1295,8 @@ def ingest(
             detail="The network flow could not be analyzed",
         ) from exc
 
-    threshold = sensor.custom_mse_threshold or TAU
-    critical_threshold = max(CRITICAL_MSE, threshold * 3)
+    threshold = sensor.custom_mse_threshold or DEFAULT_THRESHOLD
+    critical_threshold = critical_threshold_for(threshold)
     anomaly = mse_score > threshold
     critical = mse_score >= critical_threshold
     source_ip = str(flow.source_ip)
@@ -1369,7 +1376,7 @@ def ingest(
         (mitigation_applied, is_new, dashboard_state_persisted,
          applied_event_id, generation) = _record_alert_and_response(
             sensor=sensor, flow=flow, mse_score=mse_score, anomaly=anomaly,
-            critical=critical, severity=severity,
+            severity=severity,
             unrecognized_device=unrecognized_device,
             link_degraded=link_degraded, response_suspended=response_suspended,
         )
@@ -1426,6 +1433,8 @@ def ingest(
         response_message = "Anomaly recorded locally; site is in informative-only mode"
     elif not sensor.active_response_enabled:
         response_message = "Anomaly recorded locally; active response is disabled for this site"
+    elif not critical:
+        response_message = "Anomaly recorded locally; below critical quarantine threshold"
     else:
         response_message = "Anomaly recorded locally, but source IP quarantine failed"
 
