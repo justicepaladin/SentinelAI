@@ -15,7 +15,8 @@ import logging
 import os
 import tempfile
 import uuid
-from datetime import date, datetime, timezone
+from collections.abc import Iterator
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,104 @@ def _json_default(value: Any) -> Any:
     if callable(tolist):  # NumPy array
         return tolist()
     raise TypeError(f"{type(value).__name__} is not JSON serializable")
+
+
+def resolve_log_dir() -> Path:
+    """Directory used by ``AuditLogWriter`` when none is passed explicitly."""
+
+    return Path(os.getenv("SENTINEL_LOG_DIR", DEFAULT_LOG_DIR)).expanduser()
+
+
+def _reverse_lines(path: Path, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
+    """Yield the non-empty lines of ``path`` from last to first without loading it all."""
+
+    with path.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        position = handle.tell()
+        remainder = b""
+        while position > 0:
+            read_size = min(chunk_size, position)
+            position -= read_size
+            handle.seek(position)
+            parts = (handle.read(read_size) + remainder).split(b"\n")
+            remainder = parts[0]
+            for line in reversed(parts[1:]):
+                if line.strip():
+                    yield line
+        if remainder.strip():
+            yield remainder
+
+
+def _parse_timestamp(value: Any) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+
+
+def read_recent_traffic(
+    log_dir: str | Path | None,
+    *,
+    site_id: int,
+    sensor_id: int,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Return up to ``limit`` traffic records of one sensor, newest first.
+
+    Writers use one file per process/instance, so files are merged by record
+    timestamp. Each file is read backwards, and older files are skipped once
+    ``limit`` newer records are known. Missing directories, unreadable files
+    and malformed or partially written lines are ignored; this never raises for
+    absent logs.
+    """
+
+    directory = Path(log_dir) if log_dir is not None else resolve_log_dir()
+    candidates: list[tuple[Path, float]] = []
+    try:
+        for path in directory.glob("traffic-*.log"):
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                candidates.append((path, path.stat().st_mtime))
+            except OSError:
+                continue
+    except OSError:
+        return []
+    candidates.sort(key=lambda item: item[1], reverse=True)
+
+    # File mtime can lag the record timestamp by a few ms of kernel clock granularity.
+    margin = timedelta(seconds=5)
+    found: list[tuple[datetime, dict[str, Any]]] = []
+    for path, mtime in candidates:
+        if len(found) >= limit:
+            found.sort(key=lambda item: item[0], reverse=True)
+            del found[limit:]
+            newest_possible = datetime.fromtimestamp(mtime, tz=timezone.utc)
+            if newest_possible + margin < found[-1][0]:
+                break
+        taken = 0
+        try:
+            for raw in _reverse_lines(path):
+                try:
+                    record = json.loads(raw)
+                except ValueError:
+                    continue
+                if (
+                    not isinstance(record, dict)
+                    or record.get("event") != "traffic"
+                    or record.get("sensor_id") != sensor_id
+                    or record.get("site_id") != site_id
+                ):
+                    continue
+                found.append((_parse_timestamp(record.get("timestamp")), record))
+                taken += 1
+                if taken >= limit:
+                    break
+        except OSError:
+            continue
+    found.sort(key=lambda item: item[0], reverse=True)
+    return [record for _, record in found[:limit]]
 
 
 class _DailySizeJsonlHandler(logging.Handler):
@@ -149,9 +248,9 @@ class AuditLogWriter:
         log_dir: str | Path | None = None,
         max_bytes: int | None = None,
     ) -> None:
-        self.log_dir = Path(
-            log_dir if log_dir is not None else os.getenv("SENTINEL_LOG_DIR", DEFAULT_LOG_DIR)
-        ).expanduser()
+        self.log_dir = (
+            Path(log_dir).expanduser() if log_dir is not None else resolve_log_dir()
+        )
         self.max_bytes = int(
             max_bytes if max_bytes is not None else os.getenv("SENTINEL_LOG_MAX_BYTES", DEFAULT_MAX_BYTES)
         )
@@ -188,6 +287,11 @@ class AuditLogWriter:
         """Record an anomalous flow and its mitigation outcome."""
 
         self._write("detection", fields)
+
+    def read_recent_flows(self, *, site_id: int, sensor_id: int, limit: int) -> list[dict[str, Any]]:
+        """Newest-first traffic records of one sensor from this writer's log directory."""
+
+        return read_recent_traffic(self.log_dir, site_id=site_id, sensor_id=sensor_id, limit=limit)
 
     def close(self) -> None:
         """Close open descriptors during FastAPI shutdown or test teardown."""

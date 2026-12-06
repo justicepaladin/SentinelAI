@@ -735,6 +735,91 @@ class Api75Tests(unittest.TestCase):
             "GET", "/sensors/99999/telemetry", token=self.admin_token,
         )[0], 404)
 
+    def _use_file_audit_log(self) -> Any:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        writer = main.AuditLogWriter(directory.name)
+        self.addCleanup(writer.close)
+        main.app.state.audit_log = writer
+        return writer
+
+    def test_recent_flows_returns_newest_first_with_limit_and_78_features(self) -> None:
+        self._use_file_audit_log()
+        with patch.object(main, "_predict_mse", return_value=P90):
+            for source_ip in ("8.8.1.1", "8.8.2.2", "8.8.3.3"):
+                self.assertEqual(request_json(
+                    "POST", "/ingest", token=self.sensor_token_a,
+                    body=self._flow(source_ip),
+                )[0], 200)
+            self.assertEqual(request_json(
+                "POST", "/ingest", token=self.sensor_token_b, body=self._flow("9.9.9.9"),
+            )[0], 200)
+
+        path = f"/sensors/{self.sensor_a_id}/recent-flows"
+        for token in (self.sensor_token_a, self.admin_token):
+            status, body = request_json("GET", path, token=token, query={"limit": 2})
+            self.assertEqual(status, 200)
+            self.assertEqual((body["sensor_id"], body["site_id"], body["count"]),
+                             (self.sensor_a_id, self.site_a_id, 2))
+            self.assertEqual([flow["source_ip"] for flow in body["flows"]], ["8.8.3.3", "8.8.2.2"])
+        flow = body["flows"][0]
+        self.assertEqual(flow["destination_ip"], "198.51.100.8")
+        self.assertEqual(flow["destination_port"], 443)
+        self.assertEqual(flow["mse_score"], P90)
+        self.assertFalse(flow["anomaly"])
+        self.assertEqual(flow["severity"], "normal")
+        self.assertIsNotNone(flow["timestamp"])
+        self.assertEqual(len(flow["features"]), 78)
+        self.assertTrue(all(value == 0.0 for value in flow["features"].values()))
+        self.assertFalse({"payload", "raw", "data"} & set(flow))
+
+        status, body = request_json("GET", path, token=self.admin_token)
+        self.assertEqual([item["source_ip"] for item in body["flows"]],
+                         ["8.8.3.3", "8.8.2.2", "8.8.1.1"])
+        self.assertEqual(request_json("GET", path, token=self.admin_token,
+                                      query={"limit": 101})[0], 422)
+        self.assertEqual(request_json("GET", path, token=self.admin_token,
+                                      query={"limit": 0})[0], 422)
+
+    def test_recent_flows_rejects_other_sensors_of_same_or_other_site(self) -> None:
+        self._use_file_audit_log()
+        with patch.object(main, "_predict_mse", return_value=P90):
+            self.assertEqual(request_json(
+                "POST", "/ingest", token=self.sensor_token_a, body=self._flow(),
+            )[0], 200)
+        sibling_token = "sensor-a2-" + "d" * 48
+        with self.session_factory.begin() as db:
+            db.add(Sensor(
+                site_id=self.site_a_id, name="edge-a2",
+                token_hash=hashlib.sha256(sibling_token.encode()).hexdigest(),
+            ))
+        path = f"/sensors/{self.sensor_a_id}/recent-flows"
+        self.assertEqual(request_json("GET", path, token=self.sensor_token_a)[0], 200)
+        self.assertEqual(request_json("GET", path, token=self.sensor_token_b)[0], 403)
+        self.assertEqual(request_json("GET", path, token=sibling_token)[0], 403)
+        self.assertEqual(request_json("GET", path)[0], 401)
+        self.assertEqual(request_json(
+            "GET", "/sensors/99999/recent-flows", token=self.admin_token,
+        )[0], 404)
+
+    def test_recent_flows_is_empty_without_previous_records(self) -> None:
+        self._use_file_audit_log()
+        status, body = request_json(
+            "GET", f"/sensors/{self.sensor_a_id}/recent-flows", token=self.sensor_token_a,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["count"], 0)
+        self.assertEqual(body["flows"], [])
+
+        main.app.state.audit_log = None
+        with tempfile.TemporaryDirectory() as missing, patch.dict(
+            os.environ, {"SENTINEL_LOG_DIR": os.path.join(missing, "absent")},
+        ):
+            status, body = request_json(
+                "GET", f"/sensors/{self.sensor_a_id}/recent-flows", token=self.admin_token,
+            )
+        self.assertEqual((status, body["count"], body["flows"]), (200, 0, []))
+
     def test_heartbeat_degradation_gates_omitted_ingest_field_until_explicit_recovery(self) -> None:
         config_path = f"/sites/{self.site_a_id}/config"
         telemetry_path = f"/sensors/{self.sensor_a_id}/telemetry"

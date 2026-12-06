@@ -52,7 +52,7 @@ try:
         update_sensor_telemetry,
         update_site_config,
     )
-    from .traffic_logging import AuditLogWriter
+    from .traffic_logging import AuditLogWriter, read_recent_traffic, resolve_log_dir
 except ImportError:  # También permite iniciar Uvicorn desde SentinelAI-Backend.
     from auth import (AdminIdentity, SensorIdentity, get_authenticated_admin,
                       get_authenticated_reader, get_authenticated_sensor)
@@ -74,7 +74,7 @@ except ImportError:  # También permite iniciar Uvicorn desde SentinelAI-Backend
         update_sensor_telemetry,
         update_site_config,
     )
-    from traffic_logging import AuditLogWriter
+    from traffic_logging import AuditLogWriter, read_recent_traffic, resolve_log_dir
 
 
 logger = logging.getLogger("sentinelai")
@@ -236,6 +236,27 @@ class SensorTelemetryView(BaseModel):
     flow_count: int
     last_link_degraded: bool
     last_link_report_at: datetime | None
+
+
+class RecentFlowView(BaseModel):
+    """One analyzed flow as recorded in the local traffic log (features only, no payload)."""
+
+    timestamp: datetime | None = None
+    source_ip: str | None = None
+    destination_ip: str | None = None
+    destination_port: int | None = None
+    mse_score: float | None = None
+    anomaly: bool | None = None
+    critical: bool | None = None
+    severity: Literal["normal", "warning", "high", "critical"] | None = None
+    features: dict[str, Any] = Field(default_factory=dict)
+
+
+class RecentFlowsView(BaseModel):
+    sensor_id: int
+    site_id: int
+    count: int
+    flows: list[RecentFlowView]
 
 
 class SiteSensorView(SensorTelemetryView):
@@ -1057,6 +1078,81 @@ def sensor_telemetry(
         raise HTTPException(status_code=404, detail="Sensor not found")
     sensor, telemetry = result
     return SensorTelemetryView(**_telemetry_fields(sensor, telemetry))
+
+
+def _recent_flow_view(record: Mapping[str, Any], feature_names: Sequence[str] | None) -> RecentFlowView:
+    """Map a traffic log record to the API shape; list features get named keys."""
+
+    features = record.get("features")
+    if isinstance(features, Mapping):
+        features = dict(features)
+    elif isinstance(features, Sequence) and not isinstance(features, (str, bytes)):
+        names = feature_names if feature_names is not None and len(feature_names) == len(features) else None
+        features = {(names[i] if names else f"feature_{i}"): value for i, value in enumerate(features)}
+    else:
+        features = {}
+    severity = record.get("severity")
+    if severity not in ("normal", "warning", "high", "critical"):
+        anomaly = record.get("anomaly")
+        if anomaly is None:
+            severity = None
+        elif record.get("critical"):
+            severity = "critical"
+        elif anomaly:
+            severity = "high"
+        elif record.get("unrecognized_device") or record.get("link_degraded"):
+            severity = "warning"
+        else:
+            severity = "normal"
+    return RecentFlowView(
+        timestamp=record.get("timestamp"),
+        source_ip=record.get("source_ip"),
+        destination_ip=record.get("destination_ip"),
+        destination_port=record.get("destination_port"),
+        mse_score=record.get("mse_score"),
+        anomaly=record.get("anomaly"),
+        critical=record.get("critical"),
+        severity=severity,
+        features=features,
+    )
+
+
+@app.get("/sensors/{sensor_id}/recent-flows", response_model=RecentFlowsView,
+         tags=["operations"])
+def sensor_recent_flows(
+    sensor_id: int,
+    request: Request,
+    principal: Annotated[AdminIdentity | SensorIdentity, Depends(get_authenticated_reader)],
+    limit: int = Query(default=20, ge=1, le=100),
+) -> RecentFlowsView:
+    """Last flows a sensor sent, newest first, read from the local JSONL traffic log."""
+
+    if isinstance(principal, SensorIdentity) and principal.sensor_id != sensor_id:
+        raise HTTPException(status_code=403, detail="Other sensor flows are forbidden")
+    try:
+        result = get_sensor_telemetry(sensor_id)
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Sensor database is unavailable") from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail="Sensor not found")
+    sensor = result[0]
+
+    audit_log = getattr(request.app.state, "audit_log", None)
+    log_dir = getattr(audit_log, "log_dir", None) or resolve_log_dir()
+    try:
+        records = read_recent_traffic(
+            log_dir, site_id=sensor.site_id, sensor_id=sensor.id, limit=limit,
+        )
+    except Exception as exc:
+        logger.exception("Could not read recent flows from the local traffic log")
+        raise HTTPException(status_code=503, detail="Local traffic log is unavailable") from exc
+
+    names = getattr(getattr(request.app.state, "scaler", None), "feature_names_in_", None)
+    flows = [_recent_flow_view(record, list(names) if names is not None else None)
+             for record in records]
+    return RecentFlowsView(
+        sensor_id=sensor.id, site_id=sensor.site_id, count=len(flows), flows=flows,
+    )
 
 
 @app.post("/sensors/{sensor_id}/heartbeat", response_model=SensorTelemetryView,
