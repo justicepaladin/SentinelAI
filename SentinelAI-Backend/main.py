@@ -683,6 +683,8 @@ async def _remove_quarantine(
     mse_score: float | None = None,
     expected_event_id: int | None = None,
     generation: object | None = None,
+    *,
+    site_name: str | None = None,
 ) -> None:
     """Release at TTL; restore the rule and retry if the DB commit fails."""
 
@@ -739,7 +741,9 @@ async def _remove_quarantine(
             if rule_removed:
                 logger.warning("[~] Cuarentena levantada para %s", source_ip)
                 if mse_score is not None:
-                    await _send_alert_notifications(source_ip, mse_score, False)
+                    await _send_alert_notifications(
+                        source_ip, mse_score, False, site_name=site_name,
+                    )
             else:
                 logger.info("Firewall rule for %s was already absent", source_ip)
             if getattr(app.state, "audit_log", None) is not None:
@@ -813,12 +817,16 @@ def _send_telegram_alert(
 
 async def _send_alert_notifications(
     source_ip: str, mse_score: float, is_blocked: bool,
+    *, site_name: str | None = None, quarantine_seconds: int | None = None,
 ) -> None:
     """Deliver both channels concurrently without propagating a channel failure."""
 
     results = await asyncio.gather(
         asyncio.to_thread(_send_telegram_alert, source_ip, mse_score, is_blocked),
-        asyncio.to_thread(_send_email_alert, source_ip, mse_score, is_blocked),
+        asyncio.to_thread(
+            _send_email_alert, source_ip, mse_score, is_blocked,
+            site_name=site_name, quarantine_seconds=quarantine_seconds,
+        ),
         return_exceptions=True,
     )
     for channel, result in zip(("Telegram", "Email"), results):
@@ -829,14 +837,19 @@ async def _send_alert_notifications(
 async def _notify_and_release_quarantine(
     site_id: int, source_ip: str, mse_score: float,
     expected_event_id: int | None = None, generation: object | None = None,
+    *, site_name: str | None = None,
 ) -> None:
     """Start the timer and both notification channels after the HTTP response."""
 
     await asyncio.gather(
-        _send_alert_notifications(source_ip, mse_score, True),
+        _send_alert_notifications(
+            source_ip, mse_score, True, site_name=site_name,
+            quarantine_seconds=QUARANTINE_SECONDS,
+        ),
         _remove_quarantine(
             site_id, source_ip, QUARANTINE_SECONDS, mse_score,
             expected_event_id, generation,
+            site_name=site_name,
         ),
     )
 
@@ -1488,6 +1501,7 @@ def ingest(
             background_tasks.add_task(
                 _notify_and_release_quarantine, sensor.site_id, source_ip,
                 mse_score, applied_event_id, generation,
+                site_name=sensor.site_slug,
             )
         try:
             audit_log.log_detection(

@@ -11,8 +11,12 @@ import sys
 import threading
 import unittest
 from datetime import datetime, timezone
+from email import policy
+from email.parser import BytesParser
+from email.utils import parseaddr
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, call, patch
+from zoneinfo import ZoneInfoNotFoundError
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "SentinelAI-Backend"))
@@ -60,6 +64,9 @@ class EmailAlertTests(unittest.TestCase):
         self.assertEqual(delivery.kwargs["to_addrs"], DEFAULT_RECIPIENTS)
         self.assertEqual(delivery.kwargs["from_addr"], "sender@example.test")
         self.assertEqual(str(delivery.args[0]["To"]), ", ".join(DEFAULT_RECIPIENTS))
+        self.assertEqual(
+            str(delivery.args[0]["From"]), "SentinelAI Alertas <sender@example.test>",
+        )
 
     def test_empty_recipient_environment_uses_defaults(self) -> None:
         for value in ("", " \t ", " , , "):
@@ -94,24 +101,123 @@ class EmailAlertTests(unittest.TestCase):
                 email_alerts._send_email_alert(SOURCE_IP, MSE, True)
                 delivery = self.smtp.send_message.call_args
                 self.assertEqual(delivery.kwargs["from_addr"], expected)
-                self.assertEqual(str(delivery.args[0]["From"]), expected)
+                self.assertEqual(parseaddr(str(delivery.args[0]["From"])), ("SentinelAI Alertas", expected))
 
-    def test_plain_text_spanish_message_includes_state_ip_mse_and_utc(self) -> None:
+    def test_sender_display_name_override_roundtrips_with_mime_alternatives(self) -> None:
+        for name in ("Seguridad · Depósito Central", "", " "):
+            with self.subTest(name=name), patch.dict(os.environ, {"SMTP_FROM_NAME": name}):
+                email_alerts._send_email_alert(SOURCE_IP, MSE, True)
+                message = self.smtp.send_message.call_args.args[0]
+                parsed = BytesParser(policy=policy.default).parsebytes(message.as_bytes())
+                self.assertEqual(
+                    parseaddr(str(parsed["From"])),
+                    (name.strip() or "SentinelAI Alertas", SMTP_ENV["SMTP_USERNAME"]),
+                )
+                self.assertEqual(parsed.get_content_type(), "multipart/alternative")
+                self.assertIn("Alerta crítica", str(parsed["Subject"]))
+                self.assertIn("ALERTA CRÍTICA", parsed.get_body(("plain",)).get_content())
+                self.assertIn("ALERTA CRÍTICA", parsed.get_body(("html",)).get_content())
+
+    def test_multipart_spanish_message_includes_subject_state_ip_mse_art_utc_and_link(self) -> None:
         now = datetime(2026, 12, 7, 18, 30, tzinfo=timezone.utc)
         with patch.object(email_alerts, "datetime") as clock:
             clock.now.return_value = now
-            for blocked, state in ((True, "Cuarentena activada"), (False, "Cuarentena liberada")):
+            cases = (
+                (True, "Cuarentena activada (iptables DROP)",
+                 "ALERTA CRÍTICA · CUARENTENA ACTIVA", "#dc2626", "#fef2f2", "#fecaca",
+                 f"[SentinelAI] Alerta crítica — IP bloqueada en cuarentena ({SOURCE_IP})"),
+                (False, "Cuarentena liberada (regla removida)",
+                 "CUARENTENA LIBERADA · IP HABILITADA", "#15803d", "#f0fdf4", "#bbf7d0",
+                 f"[SentinelAI] Cuarentena liberada — IP rehabilitada ({SOURCE_IP})"),
+            )
+            for blocked, state, badge, color, background, border, subject in cases:
                 with self.subTest(blocked=blocked):
                     email_alerts._send_email_alert(SOURCE_IP, MSE, blocked)
                     message = self.smtp.send_message.call_args.args[0]
-                    self.assertEqual(message.get_content_type(), "text/plain")
-                    self.assertFalse(message.is_multipart())
-                    self.assertIn(state, str(message["Subject"]))
-                    self.assertIn(SOURCE_IP, str(message["Subject"]))
-                    for text in (state, SOURCE_IP, "0.012345", "UTC", "2026-12-07T18:30:00+00:00"):
-                        self.assertIn(text, message.get_content())
-                    self.assertNotIn("<html", message.get_content())
+                    self.assertEqual(str(message["Subject"]), subject)
+                    self.assertEqual(message.get_content_type(), "multipart/alternative")
+                    self.assertEqual(
+                        [part.get_content_type() for part in message.iter_parts()],
+                        ["text/plain", "text/html"],
+                    )
+                    plain = message.get_body(("plain",)).get_content()
+                    html = message.get_body(("html",)).get_content()
+                    for body in (plain, html):
+                        for text in (
+                            "SentinelAI · IDPS Distribuido", state, badge, SOURCE_IP, "0.012345",
+                            "07/12/2026 15:30:00 ART", "2026-12-07T18:30:00+00:00",
+                            "UTC", "https://demo.sentinelai.ar", "no responda a esta dirección",
+                        ):
+                            self.assertIn(text, body)
+                        self.assertNotIn("Sitio monitoreado", body)
+                        self.assertNotIn("Duración de bloqueo", body)
+                    for expected_color in (color, background, border):
+                        self.assertIn(expected_color, html)
+                    self.assertIn("Ficha técnica", plain)
+                    self.assertNotIn("<html", plain)
             clock.now.assert_called_with(timezone.utc)
+
+    def test_optional_site_and_block_duration_in_both_alternatives(self) -> None:
+        for blocked in (True, False):
+            with self.subTest(blocked=blocked):
+                email_alerts._send_email_alert(
+                    SOURCE_IP, MSE, blocked, site_name="Depósito Central", quarantine_seconds=60,
+                )
+                message = self.smtp.send_message.call_args.args[0]
+                for subtype in ("plain", "html"):
+                    body = message.get_body((subtype,)).get_content()
+                    self.assertIn("Sitio monitoreado", body)
+                    self.assertIn("Depósito Central", body)
+                    if blocked:
+                        self.assertIn("Duración de bloqueo", body)
+                        self.assertIn("60 segundos", body)
+                    else:
+                        self.assertNotIn("Duración de bloqueo", body)
+                        self.assertNotIn("60 segundos", body)
+
+    def test_dashboard_url_default_environment_and_parameter_priority(self) -> None:
+        cases = (
+            ("", None, "https://demo.sentinelai.ar"),
+            ("https://console.example.test/env", None, "https://console.example.test/env"),
+            ("https://console.example.test/env", "https://console.example.test/site", "https://console.example.test/site"),
+        )
+        for env_url, override, expected in cases:
+            with self.subTest(env_url=env_url, override=override), patch.dict(
+                os.environ, {"SENTINEL_DASHBOARD_URL": env_url},
+            ):
+                email_alerts._send_email_alert(SOURCE_IP, MSE, True, dashboard_url=override)
+                message = self.smtp.send_message.call_args.args[0]
+                self.assertIn(expected, message.get_body(("plain",)).get_content())
+                self.assertIn(f'href="{expected}"', message.get_body(("html",)).get_content())
+
+    def test_html_escapes_optional_site_and_dashboard_attributes(self) -> None:
+        site = 'Depósito <script>alert("site")</script> & oficinas'
+        url = 'https://console.example.test/?site="central"&mode=live'
+        email_alerts._send_email_alert(SOURCE_IP, MSE, True, site_name=site, dashboard_url=url)
+        message = self.smtp.send_message.call_args.args[0]
+        plain = message.get_body(("plain",)).get_content()
+        html = message.get_body(("html",)).get_content()
+        self.assertIn(site, plain)
+        self.assertIn(url, plain)
+        self.assertNotIn("<script>", html)
+        self.assertIn("&lt;script&gt;", html)
+        self.assertIn(
+            'href="https://console.example.test/?site=&quot;central&quot;&amp;mode=live"', html,
+        )
+
+    def test_timezone_fallback_preserves_art_offset_and_previous_calendar_day(self) -> None:
+        now = datetime(2026, 12, 7, 1, 2, 3, tzinfo=timezone.utc)
+        with (
+            patch.object(email_alerts, "datetime") as clock,
+            patch.object(email_alerts, "ZoneInfo", side_effect=ZoneInfoNotFoundError),
+        ):
+            clock.now.return_value = now
+            email_alerts._send_email_alert(SOURCE_IP, MSE, False)
+        message = self.smtp.send_message.call_args.args[0]
+        for subtype in ("plain", "html"):
+            body = message.get_body((subtype,)).get_content()
+            self.assertIn("06/12/2026 22:02:03 ART", body)
+            self.assertIn("2026-12-07T01:02:03+00:00", body)
 
     def test_direct_ssl_by_port_or_flag_uses_verified_context(self) -> None:
         for settings, port in (({"SMTP_PORT": "465"}, 465), ({"SMTP_PORT": "2465", "SMTP_USE_SSL": "true"}, 2465)):
@@ -157,6 +263,7 @@ class EmailAlertTests(unittest.TestCase):
         ] + [
             {"SMTP_USE_TLS": "invalid"}, {"SMTP_USE_SSL": "invalid"},
             {"SMTP_FROM": "sender@example.test\nBcc: hidden@example.test"},
+            {"SMTP_FROM_NAME": "SentinelAI\nBcc: hidden@example.test"},
             {"ALERT_EMAIL_RECIPIENTS": "user@example.test\nBcc: hidden@example.test"},
         ]
         for configuration in settings:
@@ -217,13 +324,19 @@ class QuarantineNotificationTests(unittest.IsolatedAsyncioTestCase):
             connection = smtp.return_value.__enter__.return_value
             connection.send_message.return_value = {}
             connection.send_message.side_effect = error
-            await main._notify_and_release_quarantine(3, SOURCE_IP, MSE)
+            await main._notify_and_release_quarantine(3, SOURCE_IP, MSE, site_name="Depósito Central")
             telegram.assert_has_calls([call(SOURCE_IP, MSE, True), call(SOURCE_IP, MSE, False)], any_order=True)
             self.assertEqual(telegram.call_count, 2)
             self.assertEqual(connection.send_message.call_count, 2)
             subjects = [str(entry.args[0]["Subject"]) for entry in connection.send_message.call_args_list]
-            self.assertTrue(any("Cuarentena activada" in subject for subject in subjects))
+            self.assertTrue(any("Alerta crítica" in subject for subject in subjects))
             self.assertTrue(any("Cuarentena liberada" in subject for subject in subjects))
+            for delivery in connection.send_message.call_args_list:
+                message = delivery.args[0]
+                for subtype in ("plain", "html"):
+                    self.assertIn("Depósito Central", message.get_body((subtype,)).get_content())
+                if "Alerta crítica" in str(message["Subject"]):
+                    self.assertIn("0 segundos", message.get_body(("plain",)).get_content())
             release.assert_called_once_with(3, SOURCE_IP, expected_event_id=None)
             self.assertEqual([entry.args[0][5] for entry in firewall.call_args_list], ["-C", "-D"])
             smtp_ssl.assert_not_called()
@@ -240,9 +353,13 @@ class QuarantineNotificationTests(unittest.IsolatedAsyncioTestCase):
             ):
                 (email if failing == "_send_email_alert" else telegram).side_effect = RuntimeError("smtp-test-secret")
                 await main._notify_and_release_quarantine(3, SOURCE_IP, MSE)
-                email.assert_called_once_with(SOURCE_IP, MSE, True)
+                email.assert_called_once_with(
+                    SOURCE_IP, MSE, True, site_name=None, quarantine_seconds=main.QUARANTINE_SECONDS,
+                )
                 telegram.assert_called_once_with(SOURCE_IP, MSE, True)
-                release.assert_awaited_once_with(3, SOURCE_IP, main.QUARANTINE_SECONDS, MSE, None, None)
+                release.assert_awaited_once_with(
+                    3, SOURCE_IP, main.QUARANTINE_SECONDS, MSE, None, None, site_name=None,
+                )
                 self.assertNotIn(SMTP_ENV["SMTP_PASSWORD"], " ".join(logs.output))
 
     async def test_slow_email_leaves_telegram_timer_and_event_loop_running(self) -> None:
@@ -250,12 +367,12 @@ class QuarantineNotificationTests(unittest.IsolatedAsyncioTestCase):
         finish_email = threading.Event()
         release_started = asyncio.Event()
 
-        def slow_email(*args: object) -> None:
+        def slow_email(*args: object, **kwargs: object) -> None:
             email_started.set()
             if not finish_email.wait(timeout=3):
                 raise TimeoutError("Test did not unblock SMTP")
 
-        async def release(*args: object) -> None:
+        async def release(*args: object, **kwargs: object) -> None:
             release_started.set()
 
         with (
@@ -269,7 +386,9 @@ class QuarantineNotificationTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(release_started.wait(), timeout=1)
                 self.assertFalse(task.done())
                 telegram.assert_called_once_with(SOURCE_IP, MSE, True)
-                email.assert_called_once_with(SOURCE_IP, MSE, True)
+                email.assert_called_once_with(
+                    SOURCE_IP, MSE, True, site_name=None, quarantine_seconds=main.QUARANTINE_SECONDS,
+                )
             finally:
                 finish_email.set()
                 await asyncio.wait_for(task, timeout=2)
