@@ -35,6 +35,7 @@ try:
     from .auth import (AdminIdentity, SensorIdentity, get_authenticated_admin,
                        get_authenticated_reader, get_authenticated_sensor)
     from .database import create_database_tables
+    from .email_alerts import _send_email_alert
     from .state_store import (
         list_current_state,
         list_mitigation_events,
@@ -58,6 +59,7 @@ except ImportError:  # También permite iniciar Uvicorn desde SentinelAI-Backend
     from auth import (AdminIdentity, SensorIdentity, get_authenticated_admin,
                       get_authenticated_reader, get_authenticated_sensor)
     from database import create_database_tables
+    from email_alerts import _send_email_alert
     from state_store import (
         list_current_state,
         list_mitigation_events,
@@ -737,7 +739,7 @@ async def _remove_quarantine(
             if rule_removed:
                 logger.warning("[~] Cuarentena levantada para %s", source_ip)
                 if mse_score is not None:
-                    _send_telegram_alert(source_ip, mse_score, False)
+                    await _send_alert_notifications(source_ip, mse_score, False)
             else:
                 logger.info("Firewall rule for %s was already absent", source_ip)
             if getattr(app.state, "audit_log", None) is not None:
@@ -809,14 +811,29 @@ def _send_telegram_alert(
         logger.error("[-] Error inesperado en Telegram: %s", exc)
 
 
+async def _send_alert_notifications(
+    source_ip: str, mse_score: float, is_blocked: bool,
+) -> None:
+    """Deliver both channels concurrently without propagating a channel failure."""
+
+    results = await asyncio.gather(
+        asyncio.to_thread(_send_telegram_alert, source_ip, mse_score, is_blocked),
+        asyncio.to_thread(_send_email_alert, source_ip, mse_score, is_blocked),
+        return_exceptions=True,
+    )
+    for channel, result in zip(("Telegram", "Email"), results):
+        if isinstance(result, Exception):
+            logger.error("Falló la notificación %s (%s)", channel, type(result).__name__)
+
+
 async def _notify_and_release_quarantine(
     site_id: int, source_ip: str, mse_score: float,
     expected_event_id: int | None = None, generation: object | None = None,
 ) -> None:
-    """Start the timer and Telegram delivery together after the HTTP response."""
+    """Start the timer and both notification channels after the HTTP response."""
 
     await asyncio.gather(
-        asyncio.to_thread(_send_telegram_alert, source_ip, mse_score, True),
+        _send_alert_notifications(source_ip, mse_score, True),
         _remove_quarantine(
             site_id, source_ip, QUARANTINE_SECONDS, mse_score,
             expected_event_id, generation,
