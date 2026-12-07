@@ -32,6 +32,7 @@ def _alert_content(
     site_name: str | None,
     quarantine_seconds: int | None,
     dashboard_url: str,
+    manual_release: bool = False,
 ) -> tuple[str, str, str]:
     """Build matching plain-text and Outlook-friendly HTML alternatives."""
 
@@ -47,10 +48,16 @@ def _alert_content(
         )
     else:
         subject = f"[SentinelAI] Cuarentena liberada — IP rehabilitada ({source_ip})"
-        state = "Cuarentena liberada (regla removida)"
+        state = (
+            "Cuarentena revertida manualmente (regla removida)"
+            if manual_release else "Cuarentena liberada (regla removida)"
+        )
         badge = "CUARENTENA LIBERADA · IP HABILITADA"
         color, background, border = "#15803d", "#f0fdf4", "#bbf7d0"
         summary = (
+            "Un operador revirtió manualmente la cuarentena desde la consola y "
+            "la regla de bloqueo fue removida del firewall."
+            if manual_release else
             "Expiró el tiempo de cuarentena configurado y la regla de bloqueo "
             "fue removida automáticamente del firewall."
         )
@@ -170,6 +177,7 @@ def _send_email_alert(
     site_name: str | None = None,
     quarantine_seconds: int | None = None,
     dashboard_url: str | None = None,
+    manual_release: bool = False,
 ) -> None:
     """Send a text/HTML alert; recipient overrides take precedence over the env.
 
@@ -218,6 +226,7 @@ def _send_email_alert(
         subject, plain_body, html_body = _alert_content(
             source_ip, mse_score, is_blocked, site_name=site_name,
             quarantine_seconds=quarantine_seconds, dashboard_url=dashboard,
+            manual_release=manual_release,
         )
         message = EmailMessage()
         message["Subject"] = subject

@@ -769,7 +769,7 @@ async def _remove_quarantine(
                 continue
             if rule_removed:
                 logger.warning("[~] Cuarentena levantada para %s", source_ip)
-                if mse_score is not None:
+                if released and mse_score is not None:
                     await _send_alert_notifications(
                         site_id, source_ip, mse_score, False, site_name=site_name,
                     )
@@ -796,6 +796,8 @@ def _send_telegram_alert(
     source_ip: str,
     mse_score: float,
     malicious: bool = True,
+    *,
+    manual_release: bool = False,
 ) -> None:
     """Envía una notificación a Telegram usando la API oficial."""
     token = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -821,6 +823,13 @@ def _send_telegram_alert(
     )
 
     mensaje = mensaje_malicioso if malicious else mensaje_liberacion
+    if manual_release and not malicious:
+        mensaje = (
+            "🚨 *ALERTA SentinelAI* 🚨\n\n"
+            "Un operador revirtió manualmente la cuarentena desde la consola "
+            "y la regla de bloqueo fue removida del firewall.\n\n"
+            f"✅ *IP de origen:* `{source_ip}`\n"
+        )
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = {
@@ -847,6 +856,7 @@ def _send_telegram_alert(
 def _send_site_email_alert(
     site_id: int, source_ip: str, mse_score: float, is_blocked: bool,
     *, site_name: str | None = None, quarantine_seconds: int | None = None,
+    manual_release: bool = False,
 ) -> None:
     """Read current site preferences for each event; never use global recipients."""
 
@@ -863,20 +873,24 @@ def _send_site_email_alert(
     _send_email_alert(
         source_ip, mse_score, is_blocked, recipients=list(config.alert_email_recipients),
         site_name=site.name or site_name, quarantine_seconds=quarantine_seconds,
+        **({"manual_release": True} if manual_release else {}),
     )
 
 
 async def _send_alert_notifications(
     site_id: int, source_ip: str, mse_score: float, is_blocked: bool,
     *, site_name: str | None = None, quarantine_seconds: int | None = None,
+    manual_release: bool = False,
 ) -> None:
     """Deliver both channels concurrently without propagating a channel failure."""
 
+    release_options = {"manual_release": True} if manual_release else {}
     results = await asyncio.gather(
-        asyncio.to_thread(_send_telegram_alert, source_ip, mse_score, is_blocked),
+        asyncio.to_thread(_send_telegram_alert, source_ip, mse_score, is_blocked, **release_options),
         asyncio.to_thread(
             _send_site_email_alert, site_id, source_ip, mse_score, is_blocked,
             site_name=site_name, quarantine_seconds=quarantine_seconds,
+            **release_options,
         ),
         return_exceptions=True,
     )
@@ -1345,6 +1359,7 @@ def put_site_config(
 def manual_revert_quarantine(
     source_ip: IPvAnyAddress,
     _admin: Annotated[AdminIdentity, Depends(get_authenticated_admin)],
+    background_tasks: BackgroundTasks,
     site_id: int | None = Query(default=None, gt=0),
     request: Request = None,
 ) -> ManualReversionResponse:
@@ -1415,6 +1430,10 @@ def manual_revert_quarantine(
             )
         except Exception:
             logger.exception("Could not write the local manual reversion log")
+    background_tasks.add_task(
+        _send_alert_notifications, row.site_id, source, float(row.mse_score or 0.0), False,
+        manual_release=True,
+    )
     return ManualReversionResponse(site_id=row.site_id, source_ip=source,
                                    reverted=True, rule_was_present=check.returncode == 0)
 

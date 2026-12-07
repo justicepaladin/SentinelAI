@@ -11,12 +11,14 @@ import asyncio
 import hashlib
 import json
 import os
+import smtplib
 import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -50,6 +52,13 @@ from models import (  # noqa: E402
 
 P90 = 4.122895188629627e-05
 P99_9 = 0.0014348300639540836
+SMTP_TEST_ENV = {
+    "SMTP_HOST": "smtp.example.test", "SMTP_PORT": "587",
+    "SMTP_USERNAME": "sender@example.org", "SMTP_PASSWORD": "smtp-test-secret",
+    "SMTP_FROM": "sender@example.org", "SMTP_FROM_NAME": "SentinelAI Alertas",
+    "SMTP_USE_TLS": "true", "SMTP_USE_SSL": "false", "SMTP_TIMEOUT_SECONDS": "10",
+    "ALERT_EMAIL_RECIPIENTS": "global@example.org",
+}
 
 
 async def _asgi_request(
@@ -164,6 +173,7 @@ class Api75Tests(unittest.TestCase):
             patch.object(auth, "SessionLocal", self.session_factory),
             patch.object(state_store, "SessionLocal", self.session_factory),
             patch.object(main, "CRITICAL_FLOOR", main.DEFAULT_CRITICAL_FLOOR),
+            patch.object(main, "_send_telegram_alert"),
             patch.dict(
                 os.environ,
                 {"SENTINEL_ADMIN_TOKEN_SHA256": hashlib.sha256(self.admin_token.encode()).hexdigest()},
@@ -1183,6 +1193,169 @@ class Api75Tests(unittest.TestCase):
                 db.execute(update(MitigationEvent)
                            .where(MitigationEvent.id == events[1].id)
                            .values(reason="tampered"))
+
+    def test_manual_revert_notifies_both_channels_with_site_recipients_and_real_mse(self) -> None:
+        source = "203.0.113.40"
+        self._seed_quarantine(self.site_b_id, source)
+        recipients = ["site-b-security@example.org", "site-b-operator@example.org"]
+        for site_id, addresses in ((self.site_a_id, ["wrong-site@example.org"]), (self.site_b_id, recipients)):
+            self.assertEqual(request_json("PUT", f"/sites/{site_id}/config", token=self.admin_token, body={
+                "email_alerts_enabled": True, "alert_email_recipients": addresses,
+            })[0], 200)
+        firewall = StatefulFirewall()
+        with (
+            patch.dict(os.environ, SMTP_TEST_ENV),
+            patch.object(email_alerts.smtplib, "SMTP") as smtp,
+            patch.object(email_alerts.smtplib, "SMTP_SSL") as smtp_ssl,
+            patch.object(main, "_send_email_alert", wraps=email_alerts._send_email_alert) as email,
+            patch.object(main, "_send_telegram_alert") as telegram,
+            patch.object(main.subprocess, "run", side_effect=firewall),
+        ):
+            smtp.return_value.__enter__.return_value.send_message.return_value = {}
+            path = f"/quarantines/{source}/revert"
+            status, result = request_json("POST", path, token=self.admin_token, query={"site_id": self.site_b_id})
+            self.assertEqual(status, 200)
+            self.assertEqual(result["site_id"], self.site_b_id)
+            self.assertFalse(firewall.present)
+            self.assertEqual(firewall.actions, ["-C", "-D"])
+            telegram.assert_called_once_with(source, 0.01, False, manual_release=True)
+            email.assert_called_once_with(
+                source, 0.01, False, recipients=recipients, site_name="Site B",
+                quarantine_seconds=None, manual_release=True,
+            )
+            delivery = smtp.return_value.__enter__.return_value.send_message.call_args
+            self.assertEqual(delivery.kwargs["to_addrs"], recipients)
+            for subtype in ("plain", "html"):
+                body = delivery.args[0].get_body((subtype,)).get_content()
+                self.assertIn("Site B", body)
+                self.assertIn("0.010000", body)
+                self.assertIn("Cuarentena revertida manualmente", body)
+            smtp_ssl.assert_not_called()
+            self.assertEqual(request_json("POST", path, token=self.admin_token)[0], 404)
+            self.assertEqual(email.call_count, 1)
+            self.assertEqual(telegram.call_count, 1)
+
+    def test_manual_revert_with_disabled_or_empty_email_sends_only_telegram(self) -> None:
+        for index, (enabled, recipients) in enumerate(((False, ["operator@example.org"]), (True, []))):
+            with self.subTest(enabled=enabled, recipients=recipients):
+                source = f"203.0.113.{41 + index}"
+                self._seed_quarantine(self.site_a_id, source)
+                self.assertEqual(request_json("PUT", f"/sites/{self.site_a_id}/config", token=self.admin_token, body={
+                    "email_alerts_enabled": enabled, "alert_email_recipients": recipients,
+                })[0], 200)
+                firewall = StatefulFirewall()
+                with (
+                    patch.dict(os.environ, SMTP_TEST_ENV),
+                    patch.object(email_alerts.smtplib, "SMTP") as smtp,
+                    patch.object(email_alerts.smtplib, "SMTP_SSL") as smtp_ssl,
+                    patch.object(main, "_send_email_alert") as email,
+                    patch.object(main, "_send_telegram_alert") as telegram,
+                    patch.object(main.subprocess, "run", side_effect=firewall),
+                ):
+                    self.assertEqual(request_json(
+                        "POST", f"/quarantines/{source}/revert", token=self.admin_token,
+                    )[0], 200)
+                    self.assertFalse(firewall.present)
+                    telegram.assert_called_once_with(source, 0.01, False, manual_release=True)
+                    email.assert_not_called()
+                    smtp.assert_not_called()
+                    smtp_ssl.assert_not_called()
+
+    def test_manual_revert_remains_successful_if_smtp_or_telegram_fails(self) -> None:
+        self.assertEqual(request_json("PUT", f"/sites/{self.site_a_id}/config", token=self.admin_token, body={
+            "email_alerts_enabled": True, "alert_email_recipients": ["operator@example.org"],
+        })[0], 200)
+        for index, failure in enumerate(("smtp", "timeout", "telegram", "both")):
+            with self.subTest(failure=failure):
+                source = f"203.0.113.{44 + index}"
+                self._seed_quarantine(self.site_a_id, source)
+                firewall = StatefulFirewall()
+                with (
+                    patch.dict(os.environ, SMTP_TEST_ENV),
+                    patch.object(email_alerts.smtplib, "SMTP") as smtp,
+                    patch.object(email_alerts.smtplib, "SMTP_SSL"),
+                    patch.object(main, "_send_telegram_alert") as telegram,
+                    patch.object(main.subprocess, "run", side_effect=firewall),
+                    self.assertLogs("sentinelai", level="ERROR"),
+                ):
+                    transport = smtp.return_value.__enter__.return_value
+                    transport.send_message.return_value = {}
+                    if failure in ("smtp", "both"):
+                        transport.send_message.side_effect = smtplib.SMTPException("SMTP unavailable")
+                    elif failure == "timeout":
+                        transport.send_message.side_effect = TimeoutError("SMTP timeout")
+                    if failure in ("telegram", "both"):
+                        telegram.side_effect = RuntimeError("Telegram unavailable")
+                    status, result = request_json("POST", f"/quarantines/{source}/revert", token=self.admin_token)
+                    self.assertEqual(status, 200)
+                    self.assertTrue(result["reverted"])
+                    self.assertFalse(firewall.present)
+                    telegram.assert_called_once_with(source, 0.01, False, manual_release=True)
+                    transport.send_message.assert_called_once()
+                with self.session_factory() as db:
+                    self.assertIsNone(db.get(ActiveQuarantine, (self.site_a_id, source)))
+
+    def test_manual_revert_defers_delivery_until_after_handler_returns(self) -> None:
+        source = "203.0.113.48"
+        self._seed_quarantine(self.site_a_id, source)
+        background = BackgroundTasks()
+        firewall = StatefulFirewall()
+        with (
+            patch.object(main.subprocess, "run", side_effect=firewall),
+            patch.object(main, "_send_alert_notifications") as notify,
+        ):
+            result = main.manual_revert_quarantine(
+                ip_address(source), main.AdminIdentity(), background, site_id=self.site_a_id,
+            )
+            self.assertTrue(result.reverted)
+            self.assertFalse(firewall.present)
+            notify.assert_not_called()
+            self.assertEqual(len(background.tasks), 1)
+            asyncio.run(background())
+            notify.assert_awaited_once_with(self.site_a_id, source, 0.01, False, manual_release=True)
+
+    def test_manual_revert_then_expired_timers_do_not_send_duplicate_notices(self) -> None:
+        source = "203.0.113.49"
+        applied_id = self._seed_quarantine(self.site_a_id, source)
+        generation = main._new_quarantine_generation(self.site_a_id, source)
+        self.assertEqual(request_json("PUT", f"/sites/{self.site_a_id}/config", token=self.admin_token, body={
+            "alert_email_recipients": ["operator@example.org"],
+        })[0], 200)
+        firewall = StatefulFirewall()
+        with (
+            patch.object(main.subprocess, "run", side_effect=firewall),
+            patch.object(main, "_send_telegram_alert") as telegram,
+            patch.object(main, "_send_email_alert") as email,
+        ):
+            self.assertEqual(request_json("POST", f"/quarantines/{source}/revert", token=self.admin_token)[0], 200)
+            actions_after_manual = list(firewall.actions)
+            for token in (generation, None):
+                asyncio.run(main._remove_quarantine(
+                    self.site_a_id, source, delay=0, mse_score=0.01,
+                    expected_event_id=applied_id, generation=token,
+                ))
+            self.assertEqual(firewall.actions, actions_after_manual)
+            # Also cover old timers without a generation or APPLY id.
+            asyncio.run(main._remove_quarantine(self.site_a_id, source, delay=0, mse_score=0.01))
+            telegram.assert_called_once_with(source, 0.01, False, manual_release=True)
+            self.assertEqual(email.call_count, 1)
+            self.assertTrue(email.call_args.kwargs["manual_release"])
+        with self.session_factory() as db:
+            events = db.scalars(select(MitigationEvent).where(MitigationEvent.source_ip == source)).all()
+            self.assertEqual([row.event_type for row in events], ["APPLY", "MANUAL_REVERSION"])
+
+    def test_manual_revert_errors_do_not_schedule_notifications(self) -> None:
+        with patch.object(main, "_send_alert_notifications") as notify:
+            self.assertEqual(request_json("POST", "/quarantines/203.0.113.50/revert", token=self.admin_token)[0], 404)
+            source = "203.0.113.51"
+            self._seed_quarantine(self.site_a_id, source)
+            self._seed_quarantine(self.site_b_id, source)
+            self.assertEqual(request_json("POST", f"/quarantines/{source}/revert", token=self.admin_token)[0], 409)
+            source = "203.0.113.52"
+            self._seed_quarantine(self.site_a_id, source)
+            with patch.object(main.subprocess, "run", side_effect=OSError("iptables unavailable")):
+                self.assertEqual(request_json("POST", f"/quarantines/{source}/revert", token=self.admin_token)[0], 503)
+            notify.assert_not_called()
 
     def test_manual_reversion_event_rejects_update_and_delete_at_database_boundary(self) -> None:
         source = "203.0.113.28"

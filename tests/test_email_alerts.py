@@ -161,6 +161,55 @@ class EmailAlertTests(unittest.TestCase):
                     self.assertNotIn("<html", plain)
             clock.now.assert_called_with(timezone.utc)
 
+    def test_manual_release_has_distinct_plain_and_html_text_with_same_green_badge(self) -> None:
+        email_alerts._send_email_alert(SOURCE_IP, MSE, False, manual_release=True)
+        message = self.smtp.send_message.call_args.args[0]
+        for subtype in ("plain", "html"):
+            body = message.get_body((subtype,)).get_content()
+            self.assertIn("Cuarentena revertida manualmente (regla removida)", body)
+            self.assertIn(
+                "Un operador revirtió manualmente la cuarentena desde la consola y "
+                "la regla de bloqueo fue removida del firewall.", body,
+            )
+            self.assertIn("CUARENTENA LIBERADA · IP HABILITADA", body)
+            self.assertNotIn("Expiró el tiempo de cuarentena", body)
+        html = message.get_body(("html",)).get_content()
+        for color in ("#15803d", "#f0fdf4", "#bbf7d0"):
+            self.assertIn(color, html)
+
+    def test_default_and_explicit_false_keep_automatic_release_text(self) -> None:
+        for options in ({}, {"manual_release": False}):
+            with self.subTest(options=options):
+                email_alerts._send_email_alert(SOURCE_IP, MSE, False, **options)
+                message = self.smtp.send_message.call_args.args[0]
+                for subtype in ("plain", "html"):
+                    body = message.get_body((subtype,)).get_content()
+                    self.assertIn("Cuarentena liberada (regla removida)", body)
+                    self.assertIn(
+                        "Expiró el tiempo de cuarentena configurado y la regla de bloqueo "
+                        "fue removida automáticamente del firewall.", body,
+                    )
+                    self.assertNotIn("Un operador revirtió manualmente", body)
+
+    def test_telegram_manual_release_text_and_automatic_backward_compatibility(self) -> None:
+        with (
+            patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "test-token", "TELEGRAM_CHAT_ID": "test-chat"}),
+            patch.object(main.requests, "post") as post,
+        ):
+            post.return_value.status_code = 200
+            main._send_telegram_alert(SOURCE_IP, MSE, False)
+            self.assertEqual(
+                post.call_args.kwargs["json"]["text"],
+                "🚨 *ALERTA SentinelAI* 🚨\n\n"
+                "Se ha quitado la siguiente IP de cuarentena.\n\n"
+                f"✅ *IP de origen:* `{SOURCE_IP}`\n",
+            )
+            main._send_telegram_alert(SOURCE_IP, MSE, False, manual_release=True)
+            text = post.call_args.kwargs["json"]["text"]
+            self.assertIn("Un operador revirtió manualmente la cuarentena desde la consola", text)
+            self.assertIn(SOURCE_IP, text)
+            self.assertEqual(post.call_count, 2)
+
     def test_optional_site_and_block_duration_in_both_alternatives(self) -> None:
         for blocked in (True, False):
             with self.subTest(blocked=blocked):
@@ -512,6 +561,19 @@ class QuarantineNotificationTests(unittest.IsolatedAsyncioTestCase):
                 [item.kwargs["recipients"] for item in email.call_args_list],
                 [SITE_RECIPIENTS, SITE_RECIPIENTS, ["other-site@example.org"], ["other-site@example.org"]],
             )
+
+    async def test_uncommitted_release_does_not_emit_notifications_even_if_rule_was_removed(self) -> None:
+        with (
+            patch.object(main.subprocess, "run", return_value=subprocess.CompletedProcess(["iptables"], 0)),
+            patch.object(main, "release_quarantine_state", return_value=False),
+            patch.object(main, "find_active_quarantines", return_value=[]),
+            patch.object(main, "_send_telegram_alert") as telegram,
+            patch.object(main, "_send_email_alert") as email,
+            patch.object(main.app.state, "audit_log", MagicMock(), create=True),
+        ):
+            await main._remove_quarantine(3, SOURCE_IP, delay=0, mse_score=MSE)
+            telegram.assert_not_called()
+            email.assert_not_called()
 
     async def test_absent_rule_does_not_emit_release_notifications(self) -> None:
         absent = subprocess.CompletedProcess(["iptables"], 1, stdout="", stderr="Bad rule (matching rule missing)")
