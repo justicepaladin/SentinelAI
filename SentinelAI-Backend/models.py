@@ -107,6 +107,13 @@ class SiteConfig(Base):
     known_devices: Mapped[list[str]] = mapped_column(
         JSON, nullable=False, default=list, server_default="[]"
     )
+    email_alerts_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
+    # Empty means no delivery for this site, never a global recipient fallback.
+    alert_email_recipients: Mapped[list[str]] = mapped_column(
+        JSON, nullable=False, default=list, server_default="[]"
+    )
 
     site: Mapped[Site] = relationship(back_populates="config")
 

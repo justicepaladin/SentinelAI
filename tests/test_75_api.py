@@ -35,6 +35,7 @@ from sqlalchemy.pool import StaticPool
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "SentinelAI-Backend"))
 import auth  # noqa: E402
 import main  # noqa: E402
+import email_alerts  # noqa: E402
 import state_store  # noqa: E402
 from models import (  # noqa: E402
     ActiveQuarantine,
@@ -371,6 +372,8 @@ class Api75Tests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertTrue(initial["informative_only_mode"])
         self.assertEqual(initial["known_devices"], [])
+        self.assertTrue(initial["email_alerts_enabled"])
+        self.assertEqual(initial["alert_email_recipients"], [])
         self.assertEqual(request_json("GET", path, token=self.sensor_token_b)[0], 403)
 
         change = {
@@ -401,12 +404,134 @@ class Api75Tests(unittest.TestCase):
         )[0], 404)
         self.assertEqual(request_json("GET", path, token=self.admin_token)[1], updated)
 
+    def test_email_config_partial_updates_normalize_and_preserve_omitted_values(self) -> None:
+        path = f"/sites/{self.site_a_id}/config"
+        status, configured = request_json("PUT", path, token=self.admin_token, body={
+            "email_alerts_enabled": False,
+            "alert_email_recipients": [" Aufredes@UADE.edu.ar ", "aufredes@uade.edu.ar", "OTHER@example.org"],
+        })
+        self.assertEqual(status, 200)
+        expected = ["aufredes@uade.edu.ar", "other@example.org"]
+        self.assertEqual(configured["alert_email_recipients"], expected)
+        for change in ({"custom_mse_threshold": 0.002}, {"known_devices": ["10.0.0.0/8"]}):
+            status, updated = request_json("PUT", path, token=self.admin_token, body=change)
+            self.assertEqual(status, 200)
+            self.assertFalse(updated["email_alerts_enabled"])
+            self.assertEqual(updated["alert_email_recipients"], expected)
+        status, updated = request_json("PUT", path, token=self.admin_token, body={"email_alerts_enabled": True})
+        self.assertEqual(status, 200)
+        self.assertTrue(updated["email_alerts_enabled"])
+        self.assertEqual(updated["alert_email_recipients"], expected)
+        status, updated = request_json("PUT", path, token=self.admin_token, body={"alert_email_recipients": []})
+        self.assertEqual(status, 200)
+        self.assertTrue(updated["email_alerts_enabled"])
+        self.assertEqual(updated["alert_email_recipients"], [])
+        self.assertEqual(request_json("GET", path, token=self.sensor_token_a)[1], updated)
+        with self.session_factory() as db:
+            config = db.get(SiteConfig, self.site_a_id)
+            self.assertTrue(config.email_alerts_enabled)
+            self.assertEqual(config.alert_email_recipients, [])
+
+    def test_email_config_nulls_are_rejected_without_changing_settings(self) -> None:
+        path = f"/sites/{self.site_a_id}/config"
+        before = request_json("GET", path, token=self.admin_token)[1]
+        for field in ("email_alerts_enabled", "alert_email_recipients"):
+            with self.subTest(field=field):
+                status, error = request_json("PUT", path, token=self.admin_token, body={field: None})
+                self.assertEqual(status, 422)
+                self.assertIn(field, str(error["detail"]))
+                self.assertEqual(request_json("GET", path, token=self.admin_token)[1], before)
+
+    def test_email_config_recipient_limit_and_invalid_addresses(self) -> None:
+        path = f"/sites/{self.site_a_id}/config"
+        valid = [f"operator{i}@example.org" for i in range(20)]
+        self.assertEqual(request_json("PUT", path, token=self.admin_token, body={
+            "alert_email_recipients": valid,
+        })[0], 200)
+        self.assertEqual(request_json("PUT", path, token=self.admin_token, body={
+            "alert_email_recipients": valid + ["operator20@example.org"],
+        })[0], 422)
+        for invalid in (
+            "correo-invalido", "", "   ", "two@@example.org", "sp ace@example.org",
+            "operator@localhost", "operator@example.c", "operator@example.123",
+            ".operator@example.org", "operator..x@example.org", "operator.@example.org",
+            "operator@-example.org", "operator@example-.org", "operator@ex_ample.org",
+            "operator@example.org\nBcc: hidden@example.org", "operator@exam ple.org",
+        ):
+            with self.subTest(invalid=invalid):
+                status, error = request_json("PUT", path, token=self.admin_token, body={
+                    "alert_email_recipients": [invalid],
+                })
+                self.assertEqual(status, 422)
+                self.assertIn(invalid, error["detail"][0]["input"])
+        self.assertEqual(request_json("GET", path, token=self.admin_token)[1]["alert_email_recipients"], valid)
+
+    def test_email_config_get_and_put_for_a_site_without_config_row(self) -> None:
+        with self.session_factory.begin() as db:
+            site = Site(slug="no-config", name="No config")
+            db.add(site)
+            db.flush()
+            site_id = site.id
+        path = f"/sites/{site_id}/config"
+        status, defaults = request_json("GET", path, token=self.admin_token)
+        self.assertEqual(status, 200)
+        self.assertTrue(defaults["email_alerts_enabled"])
+        self.assertEqual(defaults["alert_email_recipients"], [])
+        status, configured = request_json("PUT", path, token=self.admin_token, body={
+            "alert_email_recipients": ["operator+alerts@example.org"],
+        })
+        self.assertEqual(status, 200)
+        self.assertTrue(configured["email_alerts_enabled"])
+        self.assertEqual(configured["alert_email_recipients"], ["operator+alerts@example.org"])
+
+    def test_site_email_settings_control_block_and_release_without_global_fallback(self) -> None:
+        path = f"/sites/{self.site_a_id}/config"
+        recipients = ["site-operator@example.org", "site-security@example.org"]
+        settings = (
+            (True, [], False), (False, recipients, False), (True, recipients, True),
+        )
+        for enabled, addresses, should_send in settings:
+            with self.subTest(enabled=enabled, addresses=addresses):
+                self.assertEqual(request_json("PUT", path, token=self.admin_token, body={
+                    "email_alerts_enabled": enabled, "alert_email_recipients": addresses,
+                })[0], 200)
+                # Global recipients must never override an explicitly empty site list.
+                with (
+                    patch.dict(os.environ, {
+                        "SMTP_HOST": "smtp.example.test", "SMTP_USERNAME": "sender@example.org",
+                        "SMTP_PASSWORD": "smtp-test-secret", "SMTP_PORT": "587",
+                        "SMTP_USE_TLS": "true", "SMTP_USE_SSL": "false", "SMTP_TIMEOUT_SECONDS": "10",
+                        "ALERT_EMAIL_RECIPIENTS": "global@example.org",
+                    }),
+                    patch.object(email_alerts.smtplib, "SMTP") as smtp,
+                    patch.object(email_alerts.smtplib, "SMTP_SSL") as smtp_ssl,
+                    patch.object(main, "_send_telegram_alert") as telegram,
+                    patch.object(main, "QUARANTINE_SECONDS", 0),
+                    patch.object(main.subprocess, "run", return_value=subprocess.CompletedProcess(["iptables"], 0)),
+                    patch.object(main, "release_quarantine_state", return_value=True) as release,
+                ):
+                    smtp.return_value.__enter__.return_value.send_message.return_value = {}
+                    asyncio.run(main._notify_and_release_quarantine(self.site_a_id, "192.0.2.25", P99_9))
+                    self.assertEqual(telegram.call_count, 2)
+                    self.assertEqual({item.args[2] for item in telegram.call_args_list}, {True, False})
+                    release.assert_called_once_with(self.site_a_id, "192.0.2.25", expected_event_id=None)
+                    smtp_ssl.assert_not_called()
+                    if should_send:
+                        deliveries = smtp.return_value.__enter__.return_value.send_message.call_args_list
+                        self.assertEqual(len(deliveries), 2)
+                        for delivery in deliveries:
+                            self.assertEqual(delivery.kwargs["to_addrs"], recipients)
+                            self.assertIn("Site A", delivery.args[0].get_body(("plain",)).get_content())
+                    else:
+                        smtp.assert_not_called()
+
     def test_sites_list_is_admin_global_and_sensor_scoped(self) -> None:
         with self.session_factory.begin() as db:
             db.add(Site(slug="site-c", name="Site C", is_active=False))
             db.execute(update(SiteConfig).where(SiteConfig.site_id == self.site_a_id).values(
                 custom_mse_threshold=0.002, known_devices=["10.0.0.0/24"],
-                informative_only_mode=False,
+                informative_only_mode=False, email_alerts_enabled=False,
+                alert_email_recipients=["site-a@example.org"],
             ))
 
         status, sites = request_json("GET", "/sites", token=self.admin_token)
@@ -418,6 +543,7 @@ class Api75Tests(unittest.TestCase):
             "site_id": self.site_a_id, "custom_mse_threshold": 0.002,
             "active_response_enabled": True, "informative_only_mode": False,
             "known_devices": ["10.0.0.0/24"],
+            "email_alerts_enabled": False, "alert_email_recipients": ["site-a@example.org"],
         })
         # A site without a SiteConfig row reports the same defaults as /config.
         self.assertFalse(sites[2]["is_active"])
@@ -425,6 +551,7 @@ class Api75Tests(unittest.TestCase):
             "site_id": sites[2]["id"], "custom_mse_threshold": None,
             "active_response_enabled": False, "informative_only_mode": True,
             "known_devices": [],
+            "email_alerts_enabled": True, "alert_email_recipients": [],
         })
 
         status, own = request_json("GET", "/sites", token=self.sensor_token_b)

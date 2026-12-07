@@ -211,11 +211,30 @@ def _verify_75_schema(connection: Connection) -> None:
             )
 
 
+def _ensure_email_alert_config_columns(connection: Connection) -> None:
+    """Add optional email settings without rebuilding tables or changing rows."""
+
+    columns = {column["name"] for column in inspect(connection).get_columns("site_configs")}
+    if "email_alerts_enabled" not in columns:
+        connection.exec_driver_sql(
+            "ALTER TABLE site_configs ADD COLUMN email_alerts_enabled "
+            "BOOLEAN NOT NULL DEFAULT true"
+        )
+    if "alert_email_recipients" not in columns:
+        # Match known_devices' JSON type and the explicit 75% migration.
+        default = "'[]'::json" if connection.dialect.name == "postgresql" else "'[]'"
+        connection.exec_driver_sql(
+            "ALTER TABLE site_configs ADD COLUMN alert_email_recipients "
+            f"JSON NOT NULL DEFAULT {default}"
+        )
+
+
 def create_database_tables() -> None:
     """Create a fresh schema; never silently rewrite existing projection data.
 
     Existing single-site databases require an explicit migration because
     changing primary keys at startup could leave quarantines ambiguous.
+    Email configuration is upgraded additively under the same schema lock.
     """
 
     with engine.begin() as connection:
@@ -225,5 +244,6 @@ def create_database_tables() -> None:
         Base.metadata.create_all(bind=connection)
         _verify_site_scoped_projections(connection)
         _verify_75_schema(connection)
+        _ensure_email_alert_config_columns(connection)
         # If the table predated this release, after_create did not run.
         ensure_mitigation_event_guards(connection)

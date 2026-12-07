@@ -7,6 +7,7 @@ import ipaddress
 import logging
 import math
 import os
+import re
 import subprocess
 import time
 from collections import OrderedDict
@@ -291,6 +292,8 @@ class SiteConfigView(BaseModel):
     active_response_enabled: bool
     informative_only_mode: bool
     known_devices: list[str]
+    email_alerts_enabled: bool
+    alert_email_recipients: list[str]
 
 
 class SiteView(BaseModel):
@@ -306,6 +309,32 @@ class SiteConfigUpdate(BaseModel):
     active_response_enabled: bool | None = None
     informative_only_mode: bool | None = None
     known_devices: list[str] | None = Field(default=None, max_length=512)
+    email_alerts_enabled: bool | None = None
+    alert_email_recipients: list[str] | None = Field(default=None, max_length=20)
+
+    @field_validator("alert_email_recipients")
+    @classmethod
+    def canonical_alert_email_recipients(cls, values: list[str] | None) -> list[str] | None:
+        if values is None:
+            return None
+        canonical = []
+        for value in values:
+            address = value.strip().lower()
+            # Practical ASCII dot-atom local part and DNS domain, without
+            # quoted names, whitespace, IP literals or single-label domains.
+            if (
+                len(address) > 254
+                or len(address.partition("@")[0]) > 64
+                or re.fullmatch(
+                    r"[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*"
+                    r"@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}",
+                    address, flags=re.ASCII,
+                ) is None
+            ):
+                raise ValueError(f"invalid alert email recipient: {value!r}")
+            if address not in canonical:
+                canonical.append(address)
+        return canonical
 
     @field_validator("known_devices")
     @classmethod
@@ -742,7 +771,7 @@ async def _remove_quarantine(
                 logger.warning("[~] Cuarentena levantada para %s", source_ip)
                 if mse_score is not None:
                     await _send_alert_notifications(
-                        source_ip, mse_score, False, site_name=site_name,
+                        site_id, source_ip, mse_score, False, site_name=site_name,
                     )
             else:
                 logger.info("Firewall rule for %s was already absent", source_ip)
@@ -815,8 +844,30 @@ def _send_telegram_alert(
         logger.error("[-] Error inesperado en Telegram: %s", exc)
 
 
+def _send_site_email_alert(
+    site_id: int, source_ip: str, mse_score: float, is_blocked: bool,
+    *, site_name: str | None = None, quarantine_seconds: int | None = None,
+) -> None:
+    """Read current site preferences for each event; never use global recipients."""
+
+    try:
+        result = get_site_config(site_id)
+    except SQLAlchemyError:
+        logger.error("No se envió la alerta de correo: configuración del sitio %s no disponible", site_id)
+        return
+    if result is None:
+        return
+    site, config = result
+    if config is None or not config.email_alerts_enabled or not config.alert_email_recipients:
+        return
+    _send_email_alert(
+        source_ip, mse_score, is_blocked, recipients=list(config.alert_email_recipients),
+        site_name=site.name or site_name, quarantine_seconds=quarantine_seconds,
+    )
+
+
 async def _send_alert_notifications(
-    source_ip: str, mse_score: float, is_blocked: bool,
+    site_id: int, source_ip: str, mse_score: float, is_blocked: bool,
     *, site_name: str | None = None, quarantine_seconds: int | None = None,
 ) -> None:
     """Deliver both channels concurrently without propagating a channel failure."""
@@ -824,7 +875,7 @@ async def _send_alert_notifications(
     results = await asyncio.gather(
         asyncio.to_thread(_send_telegram_alert, source_ip, mse_score, is_blocked),
         asyncio.to_thread(
-            _send_email_alert, source_ip, mse_score, is_blocked,
+            _send_site_email_alert, site_id, source_ip, mse_score, is_blocked,
             site_name=site_name, quarantine_seconds=quarantine_seconds,
         ),
         return_exceptions=True,
@@ -843,7 +894,7 @@ async def _notify_and_release_quarantine(
 
     await asyncio.gather(
         _send_alert_notifications(
-            source_ip, mse_score, True, site_name=site_name,
+            site_id, source_ip, mse_score, True, site_name=site_name,
             quarantine_seconds=QUARANTINE_SECONDS,
         ),
         _remove_quarantine(
@@ -1208,6 +1259,8 @@ def _config_view(site_id: int, config: Any) -> SiteConfigView:
         active_response_enabled=bool(config.active_response_enabled) if config else False,
         informative_only_mode=bool(config.informative_only_mode) if config else True,
         known_devices=list(config.known_devices or ()) if config else [],
+        email_alerts_enabled=bool(config.email_alerts_enabled) if config else True,
+        alert_email_recipients=list(config.alert_email_recipients or ()) if config else [],
     )
 
 
@@ -1272,7 +1325,10 @@ def put_site_config(
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
         raise HTTPException(status_code=422, detail="At least one setting is required")
-    for key in ("active_response_enabled", "informative_only_mode", "known_devices"):
+    for key in (
+        "active_response_enabled", "informative_only_mode", "known_devices",
+        "email_alerts_enabled", "alert_email_recipients",
+    ):
         if key in changes and changes[key] is None:
             raise HTTPException(status_code=422, detail=f"{key} cannot be null")
     try:

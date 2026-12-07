@@ -15,8 +15,11 @@ from email import policy
 from email.parser import BytesParser
 from email.utils import parseaddr
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 from zoneinfo import ZoneInfoNotFoundError
+
+from sqlalchemy.exc import SQLAlchemyError
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "SentinelAI-Backend"))
@@ -32,6 +35,7 @@ SMTP_ENV = {
 SOURCE_IP = "192.0.2.25"
 MSE = 0.012345
 DEFAULT_RECIPIENTS = ["aufredes@uade.edu.ar", "fmayordomo@uade.edu.ar"]
+SITE_RECIPIENTS = ["site-security@example.org", "site-operator@example.org"]
 
 
 class EmailAlertTests(unittest.TestCase):
@@ -300,6 +304,11 @@ class EmailAlertTests(unittest.TestCase):
 
 
 class QuarantineNotificationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.site = SimpleNamespace(name="Depósito Central")
+        self.config = SimpleNamespace(email_alerts_enabled=True, alert_email_recipients=list(SITE_RECIPIENTS))
+        self.lookup = self.enterContext(patch.object(main, "get_site_config", return_value=(self.site, self.config)))
+
     async def test_block_and_release_send_both_channels_and_remove_firewall(self) -> None:
         await self._exercise_quarantine()
 
@@ -333,6 +342,7 @@ class QuarantineNotificationTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any("Cuarentena liberada" in subject for subject in subjects))
             for delivery in connection.send_message.call_args_list:
                 message = delivery.args[0]
+                self.assertEqual(delivery.kwargs["to_addrs"], SITE_RECIPIENTS)
                 for subtype in ("plain", "html"):
                     self.assertIn("Depósito Central", message.get_body((subtype,)).get_content())
                 if "Alerta crítica" in str(message["Subject"]):
@@ -354,7 +364,8 @@ class QuarantineNotificationTests(unittest.IsolatedAsyncioTestCase):
                 (email if failing == "_send_email_alert" else telegram).side_effect = RuntimeError("smtp-test-secret")
                 await main._notify_and_release_quarantine(3, SOURCE_IP, MSE)
                 email.assert_called_once_with(
-                    SOURCE_IP, MSE, True, site_name=None, quarantine_seconds=main.QUARANTINE_SECONDS,
+                    SOURCE_IP, MSE, True, recipients=SITE_RECIPIENTS,
+                    site_name="Depósito Central", quarantine_seconds=main.QUARANTINE_SECONDS,
                 )
                 telegram.assert_called_once_with(SOURCE_IP, MSE, True)
                 release.assert_awaited_once_with(
@@ -387,11 +398,120 @@ class QuarantineNotificationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(task.done())
                 telegram.assert_called_once_with(SOURCE_IP, MSE, True)
                 email.assert_called_once_with(
-                    SOURCE_IP, MSE, True, site_name=None, quarantine_seconds=main.QUARANTINE_SECONDS,
+                    SOURCE_IP, MSE, True, recipients=SITE_RECIPIENTS,
+                    site_name="Depósito Central", quarantine_seconds=main.QUARANTINE_SECONDS,
                 )
             finally:
                 finish_email.set()
                 await asyncio.wait_for(task, timeout=2)
+
+    async def test_site_lookup_failure_does_not_interrupt_telegram_or_release(self) -> None:
+        self.lookup.side_effect = SQLAlchemyError("database unavailable")
+        with (
+            patch.object(main, "_send_email_alert") as email,
+            patch.object(main, "_send_telegram_alert") as telegram,
+            patch.object(main, "_remove_quarantine", new_callable=AsyncMock) as release,
+            self.assertLogs("sentinelai", level="ERROR"),
+        ):
+            await main._notify_and_release_quarantine(3, SOURCE_IP, MSE)
+            email.assert_not_called()
+            telegram.assert_called_once_with(SOURCE_IP, MSE, True)
+            release.assert_awaited_once()
+
+    async def test_missing_site_or_config_skips_email_for_both_events(self) -> None:
+        for result in (None, (self.site, None)):
+            with self.subTest(result=result), patch.object(main, "_send_email_alert") as email, patch.object(
+                main, "_send_telegram_alert",
+            ) as telegram:
+                self.lookup.return_value = result
+                for blocked in (True, False):
+                    await main._send_alert_notifications(3, SOURCE_IP, MSE, blocked)
+                email.assert_not_called()
+                self.assertEqual(telegram.call_count, 2)
+
+    async def test_release_reloads_preferences_changed_during_quarantine(self) -> None:
+        for change in ("disabled", "empty", "new_recipients", "unavailable"):
+            with self.subTest(change=change):
+                self.lookup.side_effect = None
+                self.config.email_alerts_enabled = True
+                self.config.alert_email_recipients = list(SITE_RECIPIENTS)
+                blocked_email_sent = threading.Event()
+
+                def delivered(*args: object, **kwargs: object) -> None:
+                    blocked_email_sent.set()
+
+                async def expire(_delay: int) -> None:
+                    self.assertTrue(await asyncio.to_thread(blocked_email_sent.wait, 2))
+                    if change == "disabled":
+                        self.config.email_alerts_enabled = False
+                    elif change == "empty":
+                        self.config.alert_email_recipients = []
+                    elif change == "new_recipients":
+                        self.config.alert_email_recipients = ["updated@example.org"]
+                    else:
+                        self.lookup.side_effect = SQLAlchemyError("database unavailable at release")
+
+                with (
+                    patch.object(main, "_send_email_alert", side_effect=delivered) as email,
+                    patch.object(main, "_send_telegram_alert") as telegram,
+                    patch.object(main.asyncio, "sleep", side_effect=expire),
+                    patch.object(main.subprocess, "run", return_value=subprocess.CompletedProcess(["iptables"], 0)) as firewall,
+                    patch.object(main, "release_quarantine_state", return_value=True) as release,
+                    patch.object(main.app.state, "audit_log", MagicMock(), create=True),
+                ):
+                    await main._notify_and_release_quarantine(3, SOURCE_IP, MSE)
+                    self.assertEqual(telegram.call_count, 2)
+                    release.assert_called_once()
+                    self.assertEqual([item.args[0][5] for item in firewall.call_args_list], ["-C", "-D"])
+                    self.assertEqual(email.call_args_list[0].kwargs["recipients"], SITE_RECIPIENTS)
+                    if change == "new_recipients":
+                        self.assertEqual(email.call_count, 2)
+                        self.assertEqual(email.call_args_list[1].args[2], False)
+                        self.assertEqual(email.call_args_list[1].kwargs["recipients"], ["updated@example.org"])
+                    else:
+                        self.assertEqual(email.call_count, 1)
+
+    async def test_slow_config_lookup_does_not_block_telegram_or_timer(self) -> None:
+        lookup_started = threading.Event()
+        finish_lookup = threading.Event()
+        timer_started = asyncio.Event()
+
+        def lookup(_site_id: int) -> object:
+            lookup_started.set()
+            if not finish_lookup.wait(3):
+                raise TimeoutError("Test did not unblock lookup")
+            return self.site, self.config
+
+        async def timer(*args: object, **kwargs: object) -> None:
+            timer_started.set()
+
+        self.lookup.side_effect = lookup
+        with (
+            patch.object(main, "_send_email_alert"),
+            patch.object(main, "_send_telegram_alert") as telegram,
+            patch.object(main, "_remove_quarantine", side_effect=timer),
+        ):
+            task = asyncio.create_task(main._notify_and_release_quarantine(3, SOURCE_IP, MSE))
+            try:
+                self.assertTrue(await asyncio.to_thread(lookup_started.wait, 2))
+                await asyncio.wait_for(timer_started.wait(), timeout=1)
+                telegram.assert_called_once_with(SOURCE_IP, MSE, True)
+                self.assertFalse(task.done())
+            finally:
+                finish_lookup.set()
+                await asyncio.wait_for(task, timeout=2)
+
+    async def test_site_recipients_are_isolated_between_sites(self) -> None:
+        other_config = SimpleNamespace(email_alerts_enabled=True, alert_email_recipients=["other-site@example.org"])
+        self.lookup.side_effect = lambda site_id: (self.site, self.config if site_id == 3 else other_config)
+        with patch.object(main, "_send_email_alert") as email, patch.object(main, "_send_telegram_alert"):
+            for site_id in (3, 4):
+                for blocked in (True, False):
+                    await main._send_alert_notifications(site_id, SOURCE_IP, MSE, blocked)
+            self.assertEqual(
+                [item.kwargs["recipients"] for item in email.call_args_list],
+                [SITE_RECIPIENTS, SITE_RECIPIENTS, ["other-site@example.org"], ["other-site@example.org"]],
+            )
 
     async def test_absent_rule_does_not_emit_release_notifications(self) -> None:
         absent = subprocess.CompletedProcess(["iptables"], 1, stdout="", stderr="Bad rule (matching rule missing)")
